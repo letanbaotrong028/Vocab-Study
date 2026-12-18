@@ -28,7 +28,8 @@
     "test:db:concurrency": "npm run test:db:concurrency --prefix apps/api",
     "db:validate": "npm run db:validate --prefix apps/api",
     "db:generate": "npm run db:generate --prefix apps/api",
-    "db:migrate:status": "npm run db:migrate:status --prefix apps/api"
+    "db:migrate:status": "npm run db:migrate:status --prefix apps/api",
+    "db:seed": "npm run db:seed --prefix apps/api"
   }
 }
 

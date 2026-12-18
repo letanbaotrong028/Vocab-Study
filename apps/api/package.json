@@ -21,7 +21,8 @@
     "test:db:concurrency": "node prisma/tests/completion_concurrency.mjs",
     "db:validate": "prisma validate",
     "db:generate": "prisma generate",
-    "db:migrate:status": "prisma migrate status"
+    "db:migrate:status": "prisma migrate status",
+    "db:seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.0",
@@ -57,8 +58,8 @@
     "prisma": "^7.0.0",
     "supertest": "^7.1.0",
     "ts-jest": "^29.4.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.35.0"
   }
 }
-

@@ -5,6 +5,7 @@ export default defineConfig({
   schema: 'prisma/schema.prisma',
   migrations: {
     path: 'prisma/migrations',
+    seed: 'tsx prisma/seed.ts',
   },
   datasource: {
     url:
@@ -12,4 +13,3 @@ export default defineConfig({
       'postgresql://vocabstudy:vocabstudy_dev_password@localhost:5432/vocabstudy?schema=public',
   },
 });
-
