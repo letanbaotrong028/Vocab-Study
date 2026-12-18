@@ -59,4 +59,3 @@ describe('API & PostgreSQL Integration (Real DB)', () => {
     expect(Number(tables[0]?.count ?? 0)).toBe(28);
   });
 });
-
