@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: vocabstudy-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-vocabstudy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vocabstudy_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-vocabstudy}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - vocabstudy_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vocabstudy} -d ${POSTGRES_DB:-vocabstudy}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  swagger-ui:
+    image: swaggerapi/swagger-ui:latest
+    container_name: vocabstudy-swagger-preview
+    restart: unless-stopped
+    ports:
+      - "${SWAGGER_PREVIEW_PORT:-8080}:8080"
+    environment:
+      SWAGGER_JSON: /spec/openapi.yaml
+      TRY_IT_OUT_ENABLED: "true"
+    volumes:
+      - ./docs/api/openapi.yaml:/spec/openapi.yaml:ro
+
+volumes:
+  vocabstudy_pgdata:
+

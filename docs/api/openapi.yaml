@@ -1,0 +1,151 @@
+openapi: 3.0.3
+info:
+  title: VocabStudy API
+  version: 0.1.0
+  description: |
+    Tài liệu OpenAPI (Swagger) khởi tạo cho nền tảng học từ vựng tiếng Anh **VocabStudy**.
+    File này đóng vai trò bản thiết kế hợp đồng API (contract-first) trước khi setup Backend NestJS (`apps/api`).
+    Khi Backend NestJS được khởi tạo, Swagger sẽ được tự động sinh và phục vụ tại `/api/docs`.
+
+servers:
+  - url: http://localhost:3001/api/v1
+    description: Local Backend API (NestJS)
+
+tags:
+  - name: Health
+    description: Kiểm tra trạng thái hệ thống
+  - name: Auth
+    description: Đăng ký, OTP email, đăng nhập, Google Sign-In, quên mật khẩu
+  - name: Users
+    description: Hồ sơ cá nhân, cài đặt theme, thống kê
+  - name: Roadmaps
+    description: Lộ trình học chính thức
+  - name: Decks
+    description: Bộ từ vựng cá nhân và bộ từ công khai
+  - name: Vocabulary
+    description: Kho từ vựng cá nhân và chi tiết từ
+  - name: Learning
+    description: Các phiên học (Flashcard, Quiz, Listening, Typing, Matching) & SRS
+  - name: Gamification
+    description: XP, Level, Streak, Thành tích, Bảng xếp hạng
+  - name: Admin
+    description: Quản trị hệ thống và kiểm duyệt nội dung
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-12-18T05:00:00.000Z"
+
+    RegisterRequest:
+      type: object
+      required:
+        - displayName
+        - email
+        - password
+      properties:
+        displayName:
+          type: string
+          example: Nguyen Van A
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          minLength: 8
+          example: StrongPass123!
+
+    LoginRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          example: StrongPass123!
+
+    ErrorResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+          example: 400
+        message:
+          type: string
+          example: Invalid request payload
+        error:
+          type: string
+          example: Bad Request
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Kiểm tra tình trạng hoạt động của API
+      responses:
+        "200":
+          description: Hệ thống hoạt động bình thường
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Đăng ký tài khoản mới và gửi mã OTP xác minh email
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Tạo tài khoản tạm và đã gửi mã OTP tới email
+        "400":
+          description: Dữ liệu không hợp lệ
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Email đã tồn tại
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Đăng nhập bằng email và mật khẩu
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Đăng nhập thành công, trả về access/refresh token
+        "401":
+          description: Email hoặc mật khẩu không chính xác
+
