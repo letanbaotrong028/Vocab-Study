@@ -41,6 +41,7 @@ jobs:
       CORS_ORIGIN: http://localhost:3000
       SWAGGER_ENABLED: 'true'
       DATABASE_URL: postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci?schema=public
+      PSQL_URL: postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci
 
     steps:
       - name: Checkout repository
@@ -83,7 +84,11 @@ jobs:
         run: npm run db:migrate:status
 
       - name: Run v1.6 SQL integrity smoke test
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/tests/integrity_smoke.sql
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+          psql "$PSQL_URL" -v ON_ERROR_STOP=1 -f prisma/tests/integrity_smoke.sql
 
       - name: Run v1.6 concurrency test on disposable DB
         run: |
