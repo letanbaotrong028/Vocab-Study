@@ -1,9 +1,9 @@
 # VocabStudy Web (Frontend)
 
-> **Trạng thái:** Chưa setup (chỉ mới khởi tạo khung thư mục).
+> **Trạng thái:** Đã hoàn tất nền tảng (Next.js 15 + React 19 + TypeScript + Tailwind CSS v4 + 4 themes).
 
-## Định hướng công nghệ (theo PRD Mục 17.1)
-- **Framework:** Next.js (App Router) + React
-- **Ngôn ngữ:** TypeScript
-- **Styling:** Tailwind CSS (hỗ trợ 4 theme: `light`, `cream`, `navy`, `dark`)
-
+## Công nghệ
+- **Framework:** Next.js (App Router) + React 19
+- **Ngôn ngữ:** TypeScript (`strict: true`)
+- **Styling:** Tailwind CSS v4 + 4 theme (`light`, `cream`, `navy`, `dark`) qua CSS variables trong `src/app/globals.css`
+- **Chất lượng code:** ESLint 9 + Prettier (`npm run lint`, `npm run typecheck`, `npm run format:check`, `npm run build`)

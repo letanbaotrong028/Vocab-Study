@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: Backend API (Lint, Typecheck, Tests, DB v1.6 & Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/api
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vocabstudy
+          POSTGRES_PASSWORD: vocabstudy_ci_password
+          POSTGRES_DB: vocabstudy_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vocabstudy -d vocabstudy_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      NODE_ENV: test
+      PORT: 3001
+      API_PREFIX: api/v1
+      CORS_ORIGIN: http://localhost:3000
+      SWAGGER_ENABLED: 'true'
+      DATABASE_URL: postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci?schema=public
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/api/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Validate & generate Prisma 7 client
+        run: |
+          npm run db:validate
+          npm run db:generate
+
+      - name: Check formatting (Prettier)
+        run: npm run format:check
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Typecheck (TypeScript)
+        run: npm run typecheck
+
+      - name: Run Unit & E2E tests
+        run: npm run test:all
+
+      - name: Build NestJS application
+        run: npm run build
+
+      - name: Apply Prisma migrations (with manual_constraints.sql)
+        run: npx prisma migrate deploy
+
+      - name: Verify migration status
+        run: npm run db:migrate:status
+
+      - name: Run v1.6 SQL integrity smoke test
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f prisma/tests/integrity_smoke.sql
+
+      - name: Run v1.6 concurrency test on disposable DB
+        run: |
+          psql "postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "CREATE DATABASE vocabstudy_ci_concurrency;"
+          DATABASE_URL="postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci_concurrency?schema=public" npx prisma migrate deploy
+          DATABASE_URL="postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci_concurrency?schema=public" VOCABSTUDY_ALLOW_CONCURRENCY_TEST=yes node prisma/tests/completion_concurrency.mjs
+          psql "postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/postgres" -v ON_ERROR_STOP=1 -c "DROP DATABASE vocabstudy_ci_concurrency;"
+
+      - name: Verify idempotent database seed (run twice)
+        run: |
+          npm run db:seed
+          npm run db:seed
+
+      - name: Run API integration tests against real PostgreSQL
+        run: npm run test:integration
+
+  web:
+    name: Frontend Web (Format, Lint, Typecheck & Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+
+    env:
+      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
+      NEXT_PUBLIC_SWAGGER_URL: http://localhost:3001/api/docs
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check formatting (Prettier)
+        run: npm run format:check
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Typecheck (TypeScript)
+        run: npm run typecheck
+
+      - name: Build Next.js application
+        run: npm run build
+

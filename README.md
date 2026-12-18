@@ -56,8 +56,16 @@ npm run dev:web
 
 ## Scripts hữu ích ở thư mục gốc
 
+- `npm run check` (hoặc `npm run ci`) — Chạy trọn bộ kiểm tra trước khi merge (`db:validate`, `format:check`, `lint`, `typecheck`, `test`, `build`)
+- `npm run test` / `npm run test:api:integration` — Chạy Unit + E2E tests / API Integration tests với PostgreSQL thật
 - `npm run build` (`build:api`, `build:web`) — Build cả 2 ứng dụng
 - `npm run lint` (`lint:api`, `lint:web`) — Kiểm tra ESLint
 - `npm run typecheck` (`typecheck:api`, `typecheck:web`) — Kiểm tra TypeScript
-- `npm run format` (`format:api`, `format:web`) — Định dạng code với Prettier
-- `npm run db:validate` / `npm run db:generate` — Validate & generate Prisma 7 Client
+- `npm run format` / `npm run format:check` — Định dạng & kiểm tra Prettier
+- `npm run db:validate` / `npm run db:generate` / `npm run db:seed` — Quản lý Prisma 7 & seed dữ liệu mẫu
+
+## CI (GitHub Actions)
+
+Workflow tại [.github/workflows/ci.yml](./.github/workflows/ci.yml) tự động chạy trên mọi `push` và `pull_request` vào `main`/`develop`:
+- **Job `api`:** Dựng PostgreSQL 16 thật, kiểm tra Prisma schema/migration v1.6 (`manual_constraints.sql`), chạy `integrity_smoke.sql`, `completion_concurrency.mjs`, `db:seed` (2 lần), `format:check`, `lint`, `typecheck`, Unit/E2E/Integration tests và `build`.
+- **Job `web`:** Chạy `format:check`, `lint`, `typecheck` và `next build`.
