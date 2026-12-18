@@ -13,6 +13,9 @@ describe('Health & Global HTTP Pipeline (E2E)', () => {
   beforeAll(async () => {
     process.env.DATABASE_URL ??=
       'postgresql://vocabstudy:vocabstudy_dev_password@localhost:5432/vocabstudy?schema=public';
+    process.env.JWT_ACCESS_SECRET ??= 'e2e-test-jwt-access-secret-at-least-32-chars-long';
+    process.env.OTP_PEPPER ??= 'e2e-test-otp-hmac-pepper-at-least-32-chars-long';
+    process.env.REFRESH_TOKEN_PEPPER ??= 'e2e-test-refresh-hmac-pepper-at-least-32-chars';
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],

@@ -61,12 +61,16 @@ async function bootstrap(): Promise<void> {
         },
         'bearer',
       )
-      .addCookieAuth('vocabstudy_refresh_token', {
-        type: 'apiKey',
-        in: 'cookie',
-        name: 'vocabstudy_refresh_token',
-        description: 'HttpOnly Refresh Token cookie (tự động gắn qua Set-Cookie khi đăng nhập)',
-      })
+      .addCookieAuth(
+        'vocabstudy_refresh_token',
+        {
+          type: 'apiKey',
+          in: 'cookie',
+          name: 'vocabstudy_refresh_token',
+          description: 'HttpOnly Refresh Token cookie (tự động gắn qua Set-Cookie khi đăng nhập)',
+        },
+        'vocabstudy_refresh_token',
+      )
       .addTag('Health', 'Kiểm tra trạng thái API và kết nối cơ sở dữ liệu')
       .addTag('Auth', 'Đăng ký, xác minh OTP email, đăng nhập, Google Sign-In, quên mật khẩu')
       .addTag('Users', 'Hồ sơ cá nhân, cài đặt theme, thống kê')

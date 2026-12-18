@@ -42,6 +42,10 @@ jobs:
       SWAGGER_ENABLED: 'true'
       DATABASE_URL: postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci?schema=public
       PSQL_URL: postgresql://vocabstudy:vocabstudy_ci_password@localhost:5432/vocabstudy_ci
+      JWT_ACCESS_SECRET: vocabstudy-ci-jwt-access-secret-key-at-least-32-chars
+      OTP_PEPPER: vocabstudy-ci-otp-hmac-pepper-key-at-least-32-chars
+      REFRESH_TOKEN_PEPPER: vocabstudy-ci-refresh-hmac-pepper-at-least-32-chars
+      GOOGLE_CLIENT_ID: vocabstudy-ci-google-client-id.apps.googleusercontent.com
 
     steps:
       - name: Checkout repository

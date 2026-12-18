@@ -8,6 +8,7 @@ import {
   IsString,
   Max,
   Min,
+  MinLength,
   validateSync,
 } from 'class-validator';
 
@@ -17,12 +18,17 @@ export enum NodeEnvironment {
   Test = 'test',
 }
 
+function toOptionalNumber(fallback: number) {
+  return ({ value }: { value: unknown }) =>
+    value !== undefined && value !== '' ? Number(value) : fallback;
+}
+
 export class EnvironmentVariables {
   @IsEnum(NodeEnvironment)
   @IsOptional()
   NODE_ENV: NodeEnvironment = NodeEnvironment.Development;
 
-  @Transform(({ value }) => (value !== undefined ? Number(value) : 3001))
+  @Transform(toOptionalNumber(3001))
   @IsInt()
   @Min(1)
   @Max(65535)
@@ -51,6 +57,80 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty()
   DATABASE_URL!: string;
+
+  @IsString()
+  @MinLength(32)
+  JWT_ACCESS_SECRET!: string;
+
+  @Transform(toOptionalNumber(900))
+  @IsInt()
+  @Min(60)
+  @Max(86400)
+  @IsOptional()
+  JWT_ACCESS_TTL_SECONDS: number = 900;
+
+  @Transform(toOptionalNumber(30))
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  @IsOptional()
+  REFRESH_TOKEN_TTL_DAYS: number = 30;
+
+  @IsString()
+  @MinLength(32)
+  OTP_PEPPER!: string;
+
+  @IsString()
+  @MinLength(32)
+  REFRESH_TOKEN_PEPPER!: string;
+
+  @Transform(toOptionalNumber(10))
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  @IsOptional()
+  OTP_TTL_MINUTES: number = 10;
+
+  @Transform(toOptionalNumber(5))
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  @IsOptional()
+  OTP_MAX_ATTEMPTS: number = 5;
+
+  @Transform(toOptionalNumber(60))
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  @IsOptional()
+  OTP_RESEND_COOLDOWN_SECONDS: number = 60;
+
+  @IsString()
+  @IsOptional()
+  GOOGLE_CLIENT_ID?: string;
+
+  @IsString()
+  @IsOptional()
+  SMTP_HOST?: string;
+
+  @Transform(toOptionalNumber(587))
+  @IsInt()
+  @Min(1)
+  @Max(65535)
+  @IsOptional()
+  SMTP_PORT: number = 587;
+
+  @IsString()
+  @IsOptional()
+  SMTP_USER?: string;
+
+  @IsString()
+  @IsOptional()
+  SMTP_PASS?: string;
+
+  @IsString()
+  @IsOptional()
+  SMTP_FROM?: string;
 }
 
 export function validateEnvironment(config: Record<string, unknown>): EnvironmentVariables {

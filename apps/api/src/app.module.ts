@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { validateEnvironment } from './config/env.validation';
 import { AdminModule } from './modules/admin/admin.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -20,6 +21,18 @@ import { PrismaModule } from './prisma/prisma.module';
       cache: true,
       envFilePath: ['.env.local', '.env'],
       validate: validateEnvironment,
+    }),
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => ({
+        throttlers: [
+          {
+            ttl: 60_000,
+            limit: 120,
+          },
+        ],
+        skipIf: () => configService.get<string>('NODE_ENV') === 'test',
+      }),
     }),
     PrismaModule,
     HealthModule,

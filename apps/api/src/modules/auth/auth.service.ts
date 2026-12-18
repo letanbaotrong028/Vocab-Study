@@ -1,7 +1,783 @@
-import { Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import type { ChallengePurpose, Theme, UserRole } from '../../../generated/prisma/enums';
+import type { JwtAccessPayload } from '../../common/interfaces/auth-user.interface';
+import {
+  generateNumericOtp,
+  generateOpaqueRefreshToken,
+  hashOtp,
+  hashPassword,
+  hashRefreshToken,
+  normalizeEmail,
+  verifyOtpHash,
+  verifyPassword,
+} from '../../common/utils/crypto.util';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AUTH_MESSAGES } from './auth.constants';
+import { AuthMailService } from './auth-mail.service';
+import type {
+  AuthResponseDto,
+  AuthUserSummaryDto,
+  MessageResponseDto,
+  RefreshResponseDto,
+  RegisterResponseDto,
+} from './dto/auth-response.dto';
+import type { EmailOnlyDto } from './dto/email-only.dto';
+import type { GoogleLoginDto } from './dto/google-login.dto';
+import type { LoginDto } from './dto/login.dto';
+import type { RegisterDto } from './dto/register.dto';
+import type { ResetPasswordDto } from './dto/reset-password.dto';
+import type { VerifyEmailDto } from './dto/verify-email.dto';
+import { GoogleOAuthService } from './google-oauth.service';
+
+export interface RequestSessionMeta {
+  ipAddress: string | null;
+  userAgent: string | null;
+}
+
+export interface AuthSessionBundle {
+  response: AuthResponseDto;
+  rawRefreshToken: string;
+}
+
+export interface RefreshSessionBundle {
+  response: RefreshResponseDto;
+  rawRefreshToken: string;
+}
 
 @Injectable()
 export class AuthService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(AuthService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+    private readonly mailService: AuthMailService,
+    private readonly googleOAuthService: GoogleOAuthService,
+  ) {}
+
+  async register(dto: RegisterDto): Promise<RegisterResponseDto> {
+    const email = normalizeEmail(dto.email);
+    const displayName = dto.displayName.trim();
+
+    const existing = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new ConflictException('Email này đã được đăng ký');
+    }
+
+    const passwordHash = hashPassword(dto.password);
+    const otp = generateNumericOtp(6);
+    const challengeId = randomUUID();
+    const otpTtlMinutes = this.configService.get<number>('OTP_TTL_MINUTES', 10);
+    const otpPepper = this.configService.getOrThrow<string>('OTP_PEPPER');
+    const expiresAt = new Date(Date.now() + otpTtlMinutes * 60 * 1000);
+    const codeDigest = hashOtp(otpPepper, challengeId, email, 'VERIFY_EMAIL', otp);
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            email,
+            displayName,
+            passwordHash,
+            role: 'USER',
+            status: 'PENDING_VERIFICATION',
+            preferences: {
+              create: {
+                theme: 'LIGHT',
+                timezone: 'Asia/Ho_Chi_Minh',
+                leaderboardVisible: true,
+              },
+            },
+            stats: {
+              create: {},
+            },
+          },
+          select: { id: true },
+        });
+
+        await tx.authChallenge.create({
+          data: {
+            id: challengeId,
+            userId: user.id,
+            targetEmail: email,
+            purpose: 'VERIFY_EMAIL',
+            codeDigest,
+            expiresAt,
+          },
+        });
+      });
+    } catch (error) {
+      if (this.isPrismaUniqueViolation(error)) {
+        throw new ConflictException('Email này đã được đăng ký');
+      }
+      throw error;
+    }
+
+    await this.mailService.sendOtpEmail({
+      to: email,
+      otp,
+      purpose: 'VERIFY_EMAIL',
+      expiresMinutes: otpTtlMinutes,
+    });
+
+    return {
+      message: AUTH_MESSAGES.REGISTER_SUCCESS,
+      email,
+      expiresInSeconds: otpTtlMinutes * 60,
+    };
+  }
+
+  async verifyEmail(dto: VerifyEmailDto, meta: RequestSessionMeta): Promise<AuthSessionBundle> {
+    const email = normalizeEmail(dto.email);
+    const challenge = await this.validateOtpChallenge(email, 'VERIFY_EMAIL', dto.otp);
+
+    const now = new Date();
+    const rawRefreshToken = generateOpaqueRefreshToken();
+    const refreshDigest = this.computeRefreshDigest(rawRefreshToken);
+    const refreshExpiresAt = this.computeRefreshExpiry();
+
+    const activated = await this.prisma.$transaction(async (tx) => {
+      const consumed = await tx.authChallenge.updateMany({
+        where: { id: challenge.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (consumed.count === 0) {
+        throw new BadRequestException('Mã OTP đã được sử dụng');
+      }
+
+      const user = await tx.user.findUnique({
+        where: { email },
+        select: {
+          id: true,
+          email: true,
+          displayName: true,
+          avatarUrl: true,
+          role: true,
+          status: true,
+          preferences: { select: { theme: true } },
+        },
+      });
+
+      if (!user || user.status !== 'PENDING_VERIFICATION') {
+        throw new BadRequestException('Tài khoản không ở trạng thái chờ xác minh');
+      }
+
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          status: 'ACTIVE',
+          emailVerifiedAt: now,
+        },
+      });
+
+      const session = await tx.authSession.create({
+        data: {
+          userId: user.id,
+          refreshTokenDigest: refreshDigest,
+          userAgent: meta.userAgent,
+          ipAddress: meta.ipAddress,
+          expiresAt: refreshExpiresAt,
+          lastSeenAt: now,
+        },
+        select: { id: true },
+      });
+
+      return { user, sessionId: session.id };
+    });
+
+    return this.buildAuthBundle(activated.user, activated.sessionId, rawRefreshToken);
+  }
+
+  async resendVerification(dto: EmailOnlyDto): Promise<MessageResponseDto> {
+    const email = normalizeEmail(dto.email);
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, status: true },
+    });
+
+    if (user && user.status === 'PENDING_VERIFICATION') {
+      await this.issueNewOtpIfAllowed(user.id, email, 'VERIFY_EMAIL');
+    }
+
+    return { message: AUTH_MESSAGES.RESEND_OTP_GENERIC };
+  }
+
+  async login(dto: LoginDto, meta: RequestSessionMeta): Promise<AuthSessionBundle> {
+    const email = normalizeEmail(dto.email);
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        avatarUrl: true,
+        passwordHash: true,
+        role: true,
+        status: true,
+        preferences: { select: { theme: true } },
+      },
+    });
+
+    const isPasswordValid = verifyPassword(dto.password, user?.passwordHash ?? null);
+    if (!user || !isPasswordValid) {
+      throw new UnauthorizedException(AUTH_MESSAGES.INVALID_CREDENTIALS);
+    }
+
+    if (user.status === 'PENDING_VERIFICATION') {
+      throw new ForbiddenException('Vui lòng xác minh email trước khi đăng nhập');
+    }
+
+    if (user.status !== 'ACTIVE') {
+      throw new ForbiddenException('Tài khoản hiện không thể đăng nhập');
+    }
+
+    const now = new Date();
+    const rawRefreshToken = generateOpaqueRefreshToken();
+    const session = await this.prisma.authSession.create({
+      data: {
+        userId: user.id,
+        refreshTokenDigest: this.computeRefreshDigest(rawRefreshToken),
+        userAgent: meta.userAgent,
+        ipAddress: meta.ipAddress,
+        expiresAt: this.computeRefreshExpiry(),
+        lastSeenAt: now,
+      },
+      select: { id: true },
+    });
+
+    return this.buildAuthBundle(user, session.id, rawRefreshToken);
+  }
+
+  async googleLogin(dto: GoogleLoginDto, meta: RequestSessionMeta): Promise<AuthSessionBundle> {
+    const identity = await this.googleOAuthService.verifyIdToken(dto.idToken);
+    const now = new Date();
+    const rawRefreshToken = generateOpaqueRefreshToken();
+    const refreshDigest = this.computeRefreshDigest(rawRefreshToken);
+    const refreshExpiresAt = this.computeRefreshExpiry();
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const existingOAuth = await tx.oAuthAccount.findUnique({
+        where: {
+          provider_providerSubject: {
+            provider: 'GOOGLE',
+            providerSubject: identity.sub,
+          },
+        },
+        select: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              displayName: true,
+              avatarUrl: true,
+              role: true,
+              status: true,
+              preferences: { select: { theme: true } },
+            },
+          },
+        },
+      });
+
+      let targetUser = existingOAuth?.user ?? null;
+
+      if (!targetUser) {
+        const userByEmail = await tx.user.findUnique({
+          where: { email: identity.email },
+          select: {
+            id: true,
+            email: true,
+            displayName: true,
+            avatarUrl: true,
+            role: true,
+            status: true,
+            preferences: { select: { theme: true } },
+            oauthAccounts: {
+              where: { provider: 'GOOGLE' },
+              select: { providerSubject: true },
+            },
+          },
+        });
+
+        if (!userByEmail) {
+          targetUser = await tx.user.create({
+            data: {
+              email: identity.email,
+              displayName: identity.displayName,
+              avatarUrl: identity.avatarUrl,
+              passwordHash: null,
+              role: 'USER',
+              status: 'ACTIVE',
+              emailVerifiedAt: now,
+              preferences: {
+                create: {
+                  theme: 'LIGHT',
+                  timezone: 'Asia/Ho_Chi_Minh',
+                  leaderboardVisible: true,
+                },
+              },
+              stats: { create: {} },
+              oauthAccounts: {
+                create: {
+                  provider: 'GOOGLE',
+                  providerSubject: identity.sub,
+                  providerEmail: identity.email,
+                },
+              },
+            },
+            select: {
+              id: true,
+              email: true,
+              displayName: true,
+              avatarUrl: true,
+              role: true,
+              status: true,
+              preferences: { select: { theme: true } },
+            },
+          });
+        } else if (userByEmail.status === 'PENDING_VERIFICATION') {
+          // Anti-pre-hijacking defense (API_SPEC.md Section 3.3):
+          // Clear unverified passwordHash and old OTP challenges before activating via verified Google identity.
+          await tx.authChallenge.deleteMany({
+            where: {
+              OR: [{ userId: userByEmail.id }, { targetEmail: identity.email }],
+            },
+          });
+
+          targetUser = await tx.user.update({
+            where: { id: userByEmail.id },
+            data: {
+              passwordHash: null,
+              status: 'ACTIVE',
+              emailVerifiedAt: now,
+              avatarUrl: userByEmail.avatarUrl ?? identity.avatarUrl,
+              oauthAccounts: {
+                create: {
+                  provider: 'GOOGLE',
+                  providerSubject: identity.sub,
+                  providerEmail: identity.email,
+                },
+              },
+            },
+            select: {
+              id: true,
+              email: true,
+              displayName: true,
+              avatarUrl: true,
+              role: true,
+              status: true,
+              preferences: { select: { theme: true } },
+            },
+          });
+        } else if (userByEmail.status === 'ACTIVE') {
+          const alreadyLinkedGoogle = userByEmail.oauthAccounts[0];
+          if (alreadyLinkedGoogle && alreadyLinkedGoogle.providerSubject !== identity.sub) {
+            throw new ConflictException('Email này đã được liên kết với một tài khoản Google khác');
+          }
+          if (!alreadyLinkedGoogle) {
+            await tx.oAuthAccount.create({
+              data: {
+                userId: userByEmail.id,
+                provider: 'GOOGLE',
+                providerSubject: identity.sub,
+                providerEmail: identity.email,
+              },
+            });
+          }
+          targetUser = userByEmail;
+        } else {
+          throw new ForbiddenException('Tài khoản hiện không khả dụng');
+        }
+      }
+
+      if (targetUser.status !== 'ACTIVE') {
+        throw new ForbiddenException('Tài khoản hiện không khả dụng');
+      }
+
+      const session = await tx.authSession.create({
+        data: {
+          userId: targetUser.id,
+          refreshTokenDigest: refreshDigest,
+          userAgent: meta.userAgent,
+          ipAddress: meta.ipAddress,
+          expiresAt: refreshExpiresAt,
+          lastSeenAt: now,
+        },
+        select: { id: true },
+      });
+
+      return { user: targetUser, sessionId: session.id };
+    });
+
+    return this.buildAuthBundle(result.user, result.sessionId, rawRefreshToken);
+  }
+
+  async refresh(
+    rawRefreshToken: string | undefined,
+    meta: RequestSessionMeta,
+  ): Promise<RefreshSessionBundle> {
+    if (!rawRefreshToken) {
+      throw new UnauthorizedException('Thiếu refresh token cookie');
+    }
+
+    const digest = this.computeRefreshDigest(rawRefreshToken);
+    const session = await this.prisma.authSession.findUnique({
+      where: { refreshTokenDigest: digest },
+      select: {
+        id: true,
+        userId: true,
+        revokedAt: true,
+        expiresAt: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            status: true,
+          },
+        },
+      },
+    });
+
+    if (!session) {
+      throw new UnauthorizedException('Refresh token không hợp lệ');
+    }
+
+    const now = new Date();
+
+    // Refresh token reuse detection: a previously rotated/revoked token was replayed!
+    if (session.revokedAt !== null) {
+      this.logger.warn(
+        `Refresh token reuse detected for userId=${session.userId}; revoking all active sessions.`,
+      );
+      await this.prisma.authSession.updateMany({
+        where: { userId: session.userId, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      throw new UnauthorizedException('Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại');
+    }
+
+    if (session.expiresAt <= now || session.user.status !== 'ACTIVE') {
+      await this.prisma.authSession.updateMany({
+        where: { id: session.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      throw new UnauthorizedException('Phiên đăng nhập đã hết hạn hoặc tài khoản không hoạt động');
+    }
+
+    const nextRawRefreshToken = generateOpaqueRefreshToken();
+    const nextRefreshDigest = this.computeRefreshDigest(nextRawRefreshToken);
+    const nextExpiresAt = this.computeRefreshExpiry();
+
+    const rotatedSession = await this.prisma.$transaction(async (tx) => {
+      const revokedOld = await tx.authSession.updateMany({
+        where: { id: session.id, revokedAt: null },
+        data: { revokedAt: now, lastSeenAt: now },
+      });
+
+      if (revokedOld.count === 0) {
+        // Concurrent replay race detected: revoke all sessions of this user.
+        await tx.authSession.updateMany({
+          where: { userId: session.userId, revokedAt: null },
+          data: { revokedAt: now },
+        });
+        throw new UnauthorizedException('Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại');
+      }
+
+      return tx.authSession.create({
+        data: {
+          userId: session.userId,
+          refreshTokenDigest: nextRefreshDigest,
+          userAgent: meta.userAgent,
+          ipAddress: meta.ipAddress,
+          expiresAt: nextExpiresAt,
+          lastSeenAt: now,
+        },
+        select: { id: true },
+      });
+    });
+
+    const { accessToken, expiresIn } = await this.signAccessToken({
+      sub: session.user.id,
+      email: session.user.email,
+      role: session.user.role,
+      sid: rotatedSession.id,
+    });
+
+    return {
+      response: { accessToken, expiresIn },
+      rawRefreshToken: nextRawRefreshToken,
+    };
+  }
+
+  async logout(rawRefreshToken: string | undefined): Promise<void> {
+    if (!rawRefreshToken) {
+      return;
+    }
+    const digest = this.computeRefreshDigest(rawRefreshToken);
+    await this.prisma.authSession.updateMany({
+      where: { refreshTokenDigest: digest, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+
+  async logoutAll(userId: string): Promise<void> {
+    await this.prisma.authSession.updateMany({
+      where: { userId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+
+  async forgotPassword(dto: EmailOnlyDto): Promise<MessageResponseDto> {
+    const email = normalizeEmail(dto.email);
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, status: true },
+    });
+
+    if (user && user.status === 'ACTIVE') {
+      await this.issueNewOtpIfAllowed(user.id, email, 'RESET_PASSWORD');
+    }
+
+    return { message: AUTH_MESSAGES.FORGOT_PASSWORD_GENERIC };
+  }
+
+  async resetPassword(dto: ResetPasswordDto): Promise<MessageResponseDto> {
+    const email = normalizeEmail(dto.email);
+    const challenge = await this.validateOtpChallenge(email, 'RESET_PASSWORD', dto.otp);
+
+    const now = new Date();
+    const newPasswordHash = hashPassword(dto.newPassword);
+
+    await this.prisma.$transaction(async (tx) => {
+      const consumed = await tx.authChallenge.updateMany({
+        where: { id: challenge.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (consumed.count === 0) {
+        throw new BadRequestException('Mã OTP đã được sử dụng');
+      }
+
+      const user = await tx.user.findUnique({
+        where: { email },
+        select: { id: true, status: true },
+      });
+      if (!user || user.status !== 'ACTIVE') {
+        throw new BadRequestException('Không thể đặt lại mật khẩu cho tài khoản này');
+      }
+
+      await tx.user.update({
+        where: { id: user.id },
+        data: { passwordHash: newPasswordHash },
+      });
+
+      // Revoke every active session immediately after a password reset.
+      await tx.authSession.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+    });
+
+    return { message: AUTH_MESSAGES.RESET_PASSWORD_SUCCESS };
+  }
+
+  private async issueNewOtpIfAllowed(
+    userId: string,
+    email: string,
+    purpose: ChallengePurpose,
+  ): Promise<void> {
+    const cooldownSeconds = this.configService.get<number>('OTP_RESEND_COOLDOWN_SECONDS', 60);
+    const latestChallenge = await this.prisma.authChallenge.findFirst({
+      where: { targetEmail: email, purpose },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+
+    const now = new Date();
+    if (
+      latestChallenge &&
+      cooldownSeconds > 0 &&
+      now.getTime() - latestChallenge.createdAt.getTime() < cooldownSeconds * 1000
+    ) {
+      return;
+    }
+
+    const otp = generateNumericOtp(6);
+    const challengeId = randomUUID();
+    const otpTtlMinutes = this.configService.get<number>('OTP_TTL_MINUTES', 10);
+    const otpPepper = this.configService.getOrThrow<string>('OTP_PEPPER');
+    const expiresAt = new Date(now.getTime() + otpTtlMinutes * 60 * 1000);
+    const codeDigest = hashOtp(otpPepper, challengeId, email, purpose, otp);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.authChallenge.updateMany({
+        where: { targetEmail: email, purpose, consumedAt: null },
+        data: { consumedAt: now },
+      });
+
+      await tx.authChallenge.create({
+        data: {
+          id: challengeId,
+          userId,
+          targetEmail: email,
+          purpose,
+          codeDigest,
+          expiresAt,
+        },
+      });
+    });
+
+    await this.mailService.sendOtpEmail({
+      to: email,
+      otp,
+      purpose,
+      expiresMinutes: otpTtlMinutes,
+    });
+  }
+
+  private async validateOtpChallenge(
+    email: string,
+    purpose: ChallengePurpose,
+    otp: string,
+  ): Promise<{ id: string }> {
+    const maxAttempts = this.configService.get<number>('OTP_MAX_ATTEMPTS', 5);
+    const otpPepper = this.configService.getOrThrow<string>('OTP_PEPPER');
+
+    const challenge = await this.prisma.authChallenge.findFirst({
+      where: { targetEmail: email, purpose, consumedAt: null },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        codeDigest: true,
+        expiresAt: true,
+        failedAttempts: true,
+      },
+    });
+
+    if (!challenge) {
+      throw new BadRequestException('Mã OTP không hợp lệ hoặc đã hết hạn');
+    }
+
+    if (challenge.expiresAt <= new Date()) {
+      throw new BadRequestException('Mã OTP đã hết hạn. Vui lòng yêu cầu mã mới');
+    }
+
+    if (challenge.failedAttempts >= maxAttempts) {
+      throw new HttpException(
+        'Bạn đã nhập sai mã OTP quá số lần cho phép. Vui lòng yêu cầu mã mới',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const isMatch = verifyOtpHash(
+      otpPepper,
+      challenge.id,
+      email,
+      purpose,
+      otp,
+      challenge.codeDigest,
+    );
+    if (!isMatch) {
+      const updated = await this.prisma.authChallenge.update({
+        where: { id: challenge.id },
+        data: { failedAttempts: { increment: 1 } },
+        select: { failedAttempts: true },
+      });
+
+      if (updated.failedAttempts >= maxAttempts) {
+        throw new HttpException(
+          'Bạn đã nhập sai mã OTP quá số lần cho phép. Vui lòng yêu cầu mã mới',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+
+      throw new BadRequestException('Mã OTP không chính xác');
+    }
+
+    return { id: challenge.id };
+  }
+
+  private async buildAuthBundle(
+    user: {
+      id: string;
+      email: string;
+      displayName: string;
+      avatarUrl: string | null;
+      role: UserRole;
+      preferences?: { theme: Theme } | null;
+    },
+    sessionId: string,
+    rawRefreshToken: string,
+  ): Promise<AuthSessionBundle> {
+    const { accessToken, expiresIn } = await this.signAccessToken({
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+      sid: sessionId,
+    });
+
+    const summary: AuthUserSummaryDto = {
+      id: user.id,
+      email: user.email,
+      displayName: user.displayName,
+      avatarUrl: user.avatarUrl,
+      role: user.role,
+      theme: user.preferences?.theme ?? 'LIGHT',
+    };
+
+    return {
+      response: {
+        accessToken,
+        expiresIn,
+        user: summary,
+      },
+      rawRefreshToken,
+    };
+  }
+
+  private async signAccessToken(
+    payload: JwtAccessPayload,
+  ): Promise<{ accessToken: string; expiresIn: number }> {
+    const secret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
+    const expiresIn = this.configService.get<number>('JWT_ACCESS_TTL_SECONDS', 900);
+    const accessToken = await this.jwtService.signAsync(payload, {
+      secret,
+      expiresIn,
+    });
+    return { accessToken, expiresIn };
+  }
+
+  private computeRefreshDigest(rawRefreshToken: string): string {
+    const pepper = this.configService.getOrThrow<string>('REFRESH_TOKEN_PEPPER');
+    return hashRefreshToken(pepper, rawRefreshToken);
+  }
+
+  private computeRefreshExpiry(): Date {
+    const days = this.configService.get<number>('REFRESH_TOKEN_TTL_DAYS', 30);
+    return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  }
+
+  private isPrismaUniqueViolation(error: unknown): boolean {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'P2002'
+    );
+  }
 }
