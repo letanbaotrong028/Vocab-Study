@@ -1,0 +1,34 @@
+{
+  "name": "vocabstudy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VocabStudy Monorepo — Next.js Frontend, NestJS Backend (Prisma 7 + Swagger), and future FastAPI AI Service",
+  "scripts": {
+    "install:api": "npm install --prefix apps/api",
+    "install:web": "npm install --prefix apps/web",
+    "install:all": "npm run install:api && npm run install:web",
+    "dev:api": "npm run dev --prefix apps/api",
+    "dev:web": "npm run dev --prefix apps/web",
+    "build:api": "npm run build --prefix apps/api",
+    "build:web": "npm run build --prefix apps/web",
+    "build": "npm run build:api && npm run build:web",
+    "lint:api": "npm run lint --prefix apps/api",
+    "lint:web": "npm run lint --prefix apps/web",
+    "lint": "npm run lint:api && npm run lint:web",
+    "typecheck:api": "npm run typecheck --prefix apps/api",
+    "typecheck:web": "npm run typecheck --prefix apps/web",
+    "typecheck": "npm run typecheck:api && npm run typecheck:web",
+    "format:api": "npm run format --prefix apps/api",
+    "format:web": "npm run format --prefix apps/web",
+    "format": "npm run format:api && npm run format:web",
+    "test:api": "npm run test --prefix apps/api",
+    "test:api:e2e": "npm run test:e2e --prefix apps/api",
+    "test:api:cov": "npm run test:cov --prefix apps/api",
+    "test": "npm run test:all --prefix apps/api",
+    "test:db:concurrency": "npm run test:db:concurrency --prefix apps/api",
+    "db:validate": "npm run db:validate --prefix apps/api",
+    "db:generate": "npm run db:generate --prefix apps/api",
+    "db:migrate:status": "npm run db:migrate:status --prefix apps/api"
+  }
+}
+

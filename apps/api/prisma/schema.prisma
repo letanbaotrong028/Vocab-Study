@@ -1,0 +1,681 @@
+// VocabStudy - PostgreSQL data model (Prisma ORM 7.x) - INTEGRITY FIX v1.6
+// Prisma config (DATABASE_URL) lives in ../prisma.config.ts.
+// IMPORTANT: Append prisma/manual_constraints.sql INSIDE the initial migration before applying.
+// Do not expose answerSpec, passwordHash, codeDigest, refreshTokenDigest via APIs.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider     = "postgresql"
+  relationMode = "foreignKeys"
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum Theme {
+  LIGHT
+  CREAM
+  NAVY
+  DARK
+}
+
+enum OAuthProvider {
+  GOOGLE
+}
+
+enum ChallengePurpose {
+  VERIFY_EMAIL
+  RESET_PASSWORD
+}
+
+enum VocabularyVisibility {
+  GLOBAL
+  PUBLIC
+  PRIVATE
+}
+
+enum DeckKind {
+  OFFICIAL
+  USER
+}
+
+enum DeckVisibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum ModerationStatus {
+  ACTIVE
+  HIDDEN
+  REMOVED
+}
+
+enum StudyMode {
+  FLASHCARD
+  QUIZ
+  LISTENING
+  TYPING
+  MATCHING
+}
+
+enum StudySource {
+  DECK
+  DAILY_REVIEW
+}
+
+enum SessionStatus {
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum SrsState {
+  NEW
+  LEARNING
+  REVIEW
+  MASTERED
+}
+
+enum RecallRating {
+  AGAIN
+  HARD
+  GOOD
+  EASY
+}
+
+enum XpSource {
+  STUDY_SESSION
+  ACHIEVEMENT
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+  REJECTED
+}
+
+// ------------------ IDENTITY / AUTH (5) ------------------
+
+model User {
+  id              String     @id @default(uuid()) @db.Uuid
+  email           String     @unique @db.VarChar(320)
+  displayName     String     @map("display_name") @db.VarChar(80)
+  passwordHash    String?    @map("password_hash")
+  avatarUrl       String?    @map("avatar_url")
+  emailVerifiedAt DateTime?  @map("email_verified_at") @db.Timestamptz(3)
+  role            UserRole   @default(USER)
+  status          UserStatus @default(PENDING_VERIFICATION)
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt       DateTime?  @map("deleted_at") @db.Timestamptz(3)
+
+  oauthAccounts      OAuthAccount[]
+  authChallenges     AuthChallenge[]
+  authSessions       AuthSession[]
+  preferences        UserPreference?
+  authoredEntries    VocabularyEntry[]   @relation("EntryOwner")
+  savedVocabulary    UserVocabulary[]
+  deckFolders        DeckFolder[]
+  ownedDecks         Deck[]              @relation("DeckOwner")
+  deckBookmarks      DeckBookmark[]
+  studySessions      StudySession[]
+  wordProgress       UserWordProgress[]
+  reviewLogs         ReviewLog[]
+  dailyActivities    UserDailyActivity[]
+  xpEvents           XpEvent[]
+  stats              UserStats?
+  earnedAchievements UserAchievement[]
+  reportsFiled       ContentReport[]     @relation("ReportReporter")
+  reportsResolved    ContentReport[]     @relation("ReportResolver")
+  adminAuditLogs     AdminAuditLog[]
+  settingsUpdated    SystemSetting[]
+
+  @@index([status, createdAt])
+  @@map("users")
+}
+
+model OAuthAccount {
+  id              String        @id @default(uuid()) @db.Uuid
+  userId          String        @map("user_id") @db.Uuid
+  provider        OAuthProvider
+  providerSubject String        @map("provider_subject")
+  providerEmail   String?       @map("provider_email")
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerSubject])
+  @@unique([userId, provider])
+  @@map("oauth_accounts")
+}
+
+model AuthChallenge {
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String?          @map("user_id") @db.Uuid
+  targetEmail    String           @map("target_email") @db.VarChar(320)
+  purpose        ChallengePurpose
+  // HMAC-SHA256 (secret pepper, per-challenge context); NEVER plain SHA256 of a 6-digit OTP.
+  codeDigest     String           @map("code_digest")
+  expiresAt      DateTime         @map("expires_at") @db.Timestamptz(3)
+  consumedAt     DateTime?        @map("consumed_at") @db.Timestamptz(3)
+  failedAttempts Int              @default(0) @map("failed_attempts")
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([targetEmail, purpose, createdAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("auth_challenges")
+}
+
+model AuthSession {
+  id                 String    @id @default(uuid()) @db.Uuid
+  userId             String    @map("user_id") @db.Uuid
+  refreshTokenDigest String    @unique @map("refresh_token_digest")
+  userAgent          String?   @map("user_agent")
+  ipAddress          String?   @map("ip_address") @db.Inet
+  expiresAt          DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt          DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastSeenAt         DateTime? @map("last_seen_at") @db.Timestamptz(3)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt, expiresAt])
+  @@map("auth_sessions")
+}
+
+model UserPreference {
+  userId             String   @id @map("user_id") @db.Uuid
+  theme              Theme    @default(LIGHT)
+  timezone           String   @default("Asia/Ho_Chi_Minh") @db.VarChar(64)
+  leaderboardVisible Boolean  @default(true) @map("leaderboard_visible")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
+}
+
+// ------------------ VOCABULARY / DECKS (8) ------------------
+
+model VocabularyEntry {
+  id             String               @id @default(uuid()) @db.Uuid
+  ownerUserId    String?              @map("owner_user_id") @db.Uuid
+  term           String               @db.VarChar(256)
+  normalizedTerm String               @map("normalized_term") @db.VarChar(256)
+  language       String               @default("en") @db.VarChar(8)
+  ipa            String?              @db.VarChar(256)
+  audioUrl       String?              @map("audio_url")
+  visibility     VocabularyVisibility @default(PRIVATE)
+  sourceNote     String?              @map("source_note")
+  // Never hard-delete an entry referenced by lessons or SRS; archive it instead.
+  archivedAt     DateTime?            @map("archived_at") @db.Timestamptz(3)
+  createdAt      DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  owner  User?             @relation("EntryOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  senses VocabularySense[]
+
+  // See manual_constraints.sql for partial unique indexes (global vs user-owned).
+  @@index([normalizedTerm])
+  @@index([ownerUserId, createdAt(sort: Desc)])
+  @@index([ownerUserId, archivedAt, createdAt(sort: Desc)])
+  @@index([visibility, archivedAt, normalizedTerm])
+  @@map("vocabulary_entries")
+}
+
+model VocabularySense {
+  id             String    @id @default(uuid()) @db.Uuid
+  entryId        String    @map("entry_id") @db.Uuid
+  senseOrder     Int       @map("sense_order") @db.SmallInt
+  partOfSpeech   String?   @map("part_of_speech") @db.VarChar(32)
+  meaningVi      String?   @map("meaning_vi")
+  definitionEn   String?   @map("definition_en")
+  synonyms       String[]  @default([])
+  antonyms       String[]  @default([])
+  contentVersion Int       @default(1) @map("content_version")
+  archivedAt     DateTime? @map("archived_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Snapshot provenance. The copied content is independent of its source.
+  originSenseId String? @map("origin_sense_id") @db.Uuid
+
+  entry         VocabularyEntry    @relation(fields: [entryId], references: [id], onDelete: Restrict)
+  originSense   VocabularySense?   @relation("SenseLineage", fields: [originSenseId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  derivedSenses VocabularySense[]  @relation("SenseLineage")
+  examples      SenseExample[]
+  savedBy       UserVocabulary[]
+  deckItems     DeckItem[]
+  studyItems    StudySessionItem[]
+  wordProgress  UserWordProgress[]
+  reviewLogs    ReviewLog[]
+
+  // Reordering must tolerate temporary duplicate positions. Sort by senseOrder + id.
+  @@index([entryId, archivedAt, senseOrder])
+  @@index([entryId, originSenseId])
+  @@index([originSenseId])
+  @@index([partOfSpeech])
+  @@map("vocabulary_senses")
+}
+
+model SenseExample {
+  id            String   @id @default(uuid()) @db.Uuid
+  senseId       String   @map("sense_id") @db.Uuid
+  position      Int      @db.SmallInt
+  sentenceEn    String   @map("sentence_en")
+  translationVi String?  @map("translation_vi")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  sense VocabularySense @relation(fields: [senseId], references: [id], onDelete: Cascade)
+
+  // Reordering must tolerate temporary duplicate positions. Sort by position + id.
+  @@index([senseId, position])
+  @@map("sense_examples")
+}
+
+model UserVocabulary {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  senseId      String   @map("sense_id") @db.Uuid
+  personalNote String?  @map("personal_note")
+  savedAt      DateTime @default(now()) @map("saved_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user  User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sense VocabularySense @relation(fields: [senseId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, senseId])
+  @@index([userId, savedAt(sort: Desc)])
+  @@map("user_vocabulary")
+}
+
+model DeckFolder {
+  id          String   @id @default(uuid()) @db.Uuid
+  ownerUserId String   @map("owner_user_id") @db.Uuid
+  parentId    String?  @map("parent_id") @db.Uuid
+  name        String   @db.VarChar(120)
+  position    Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  owner    User         @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  parent   DeckFolder?  @relation("FolderTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children DeckFolder[] @relation("FolderTree")
+  decks    Deck[]
+
+  @@index([ownerUserId, parentId, position])
+  @@map("deck_folders")
+}
+
+model Deck {
+  id                    String           @id @default(uuid()) @db.Uuid
+  ownerUserId           String           @map("owner_user_id") @db.Uuid
+  folderId              String?          @map("folder_id") @db.Uuid
+  originalDeckId        String?          @map("original_deck_id") @db.Uuid
+  isPublicationSnapshot Boolean          @default(false) @map("is_publication_snapshot")
+  // Same Idempotency-Key on republish returns the same version, even after archiving.
+  publicationRequestKey String?          @map("publication_request_key") @db.VarChar(100)
+  kind                  DeckKind         @default(USER)
+  title                 String           @db.VarChar(160)
+  description           String?
+  coverUrl              String?          @map("cover_url")
+  visibility            DeckVisibility   @default(PRIVATE)
+  moderationStatus      ModerationStatus @default(ACTIVE) @map("moderation_status")
+  publishedAt           DateTime?        @map("published_at") @db.Timestamptz(3)
+  archivedAt            DateTime?        @map("archived_at") @db.Timestamptz(3)
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  owner         User               @relation("DeckOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  folder        DeckFolder?        @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  originalDeck  Deck?              @relation("DeckClone", fields: [originalDeckId], references: [id], onDelete: SetNull)
+  clonedDecks   Deck[]             @relation("DeckClone")
+  items         DeckItem[]
+  bookmarks     DeckBookmark[]
+  pathLinks     LearningPathDeck[]
+  studySessions StudySession[]
+  reports       ContentReport[]
+
+  @@unique([originalDeckId, publicationRequestKey])
+  @@index([ownerUserId, createdAt(sort: Desc)])
+  @@index([visibility, moderationStatus, publishedAt(sort: Desc)])
+  @@index([folderId])
+  @@index([ownerUserId, isPublicationSnapshot, originalDeckId])
+  @@map("decks")
+}
+
+model DeckItem {
+  id        String   @id @default(uuid()) @db.Uuid
+  deckId    String   @map("deck_id") @db.Uuid
+  senseId   String   @map("sense_id") @db.Uuid
+  position  Int
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  deck  Deck            @relation(fields: [deckId], references: [id], onDelete: Cascade)
+  sense VocabularySense @relation(fields: [senseId], references: [id], onDelete: Restrict)
+
+  @@unique([deckId, senseId])
+  // Reordering must tolerate temporary duplicate positions. Sort by position + id.
+  @@index([deckId, position])
+  @@index([senseId])
+  @@map("deck_items")
+}
+
+model DeckBookmark {
+  userId  String   @map("user_id") @db.Uuid
+  deckId  String   @map("deck_id") @db.Uuid
+  savedAt DateTime @default(now()) @map("saved_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deck Deck @relation(fields: [deckId], references: [id], onDelete: Cascade)
+
+  @@id([userId, deckId])
+  @@index([deckId])
+  @@map("deck_bookmarks")
+}
+
+// ------------------ LEARNING PATHS (2) ------------------
+
+model LearningPath {
+  id          String    @id @default(uuid()) @db.Uuid
+  slug        String    @unique @db.VarChar(100)
+  title       String    @db.VarChar(160)
+  description String?
+  coverUrl    String?   @map("cover_url")
+  category    String?   @db.VarChar(64)
+  level       String?   @db.VarChar(32)
+  isPublished Boolean   @default(false) @map("is_published")
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  deckLinks     LearningPathDeck[]
+  studySessions StudySession[]
+
+  @@index([isPublished, category])
+  @@map("learning_paths")
+}
+
+model LearningPathDeck {
+  pathId   String @map("path_id") @db.Uuid
+  deckId   String @map("deck_id") @db.Uuid
+  position Int
+
+  path LearningPath @relation(fields: [pathId], references: [id], onDelete: Cascade)
+  deck Deck         @relation(fields: [deckId], references: [id], onDelete: Restrict)
+
+  @@id([pathId, deckId])
+  // Reordering must tolerate temporary duplicate positions. Sort by position + deckId.
+  @@index([pathId, position])
+  @@index([deckId])
+  @@map("learning_path_decks")
+}
+
+// ------------------ STUDY / SRS (5) ------------------
+
+model StudySession {
+  id                String        @id @default(uuid()) @db.Uuid
+  userId            String        @map("user_id") @db.Uuid
+  deckId            String?       @map("deck_id") @db.Uuid
+  pathId            String?       @map("path_id") @db.Uuid
+  deckTitleSnapshot String?       @map("deck_title_snapshot") @db.VarChar(160)
+  source            StudySource
+  mode              StudyMode
+  status            SessionStatus @default(IN_PROGRESS)
+  startRequestKey   String        @map("start_request_key") @db.VarChar(100)
+  startedAt         DateTime      @default(now()) @map("started_at") @db.Timestamptz(3)
+  completedAt       DateTime?     @map("completed_at") @db.Timestamptz(3)
+  elapsedMs         Int?          @map("elapsed_ms")
+  correctCount      Int?          @map("correct_count")
+  itemCount         Int           @default(0) @map("item_count")
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user    User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  deck    Deck?              @relation(fields: [deckId], references: [id], onDelete: SetNull)
+  path    LearningPath?      @relation(fields: [pathId], references: [id], onDelete: SetNull)
+  items   StudySessionItem[]
+  xpEvent XpEvent?
+
+  @@unique([userId, startRequestKey])
+  @@index([userId, startedAt(sort: Desc)])
+  @@index([userId, status])
+  @@index([deckId])
+  @@map("study_sessions")
+}
+
+model StudySessionItem {
+  id             String   @id @default(uuid()) @db.Uuid
+  sessionId      String   @map("session_id") @db.Uuid
+  senseId        String   @map("sense_id") @db.Uuid
+  position       Int
+  promptSnapshot Json     @map("prompt_snapshot")
+  answerSpec     Json     @map("answer_spec")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  session StudySession    @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  sense   VocabularySense @relation(fields: [senseId], references: [id], onDelete: Restrict)
+  answer  StudyAnswer?
+
+  @@unique([sessionId, position])
+  @@unique([sessionId, senseId])
+  @@index([senseId])
+  @@map("study_session_items")
+}
+
+model StudyAnswer {
+  id              String        @id @default(uuid()) @db.Uuid
+  sessionItemId   String        @unique @map("session_item_id") @db.Uuid
+  submittedAnswer Json?         @map("submitted_answer")
+  isCorrect       Boolean?      @map("is_correct")
+  recallRating    RecallRating? @map("recall_rating")
+  attemptCount    Int           @default(1) @map("attempt_count")
+  responseMs      Int?          @map("response_ms")
+  answeredAt      DateTime      @default(now()) @map("answered_at") @db.Timestamptz(3)
+
+  item      StudySessionItem @relation(fields: [sessionItemId], references: [id], onDelete: Restrict)
+  reviewLog ReviewLog?
+
+  @@map("study_answers")
+}
+
+model UserWordProgress {
+  userId          String    @map("user_id") @db.Uuid
+  senseId         String    @map("sense_id") @db.Uuid
+  state           SrsState  @default(NEW)
+  repetitionCount Int       @default(0) @map("repetition_count")
+  intervalDays    Int       @default(0) @map("interval_days")
+  easeFactor      Decimal   @default(2.50) @map("ease_factor") @db.Decimal(4, 2)
+  dueAt           DateTime? @map("due_at") @db.Timestamptz(3)
+  lastReviewedAt  DateTime? @map("last_reviewed_at") @db.Timestamptz(3)
+  reviewCount     Int       @default(0) @map("review_count")
+  lapseCount      Int       @default(0) @map("lapse_count")
+  rowVersion      Int       @default(0) @map("row_version")
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user  User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sense VocabularySense @relation(fields: [senseId], references: [id], onDelete: Restrict)
+
+  @@id([userId, senseId])
+  @@index([userId, dueAt])
+  @@index([userId, state])
+  @@map("user_word_progress")
+}
+
+model ReviewLog {
+  id            String       @id @default(uuid()) @db.Uuid
+  userId        String       @map("user_id") @db.Uuid
+  senseId       String       @map("sense_id") @db.Uuid
+  studyAnswerId String       @unique @map("study_answer_id") @db.Uuid
+  rating        RecallRating
+  beforeState   Json         @map("before_state")
+  afterState    Json         @map("after_state")
+  reviewedAt    DateTime     @default(now()) @map("reviewed_at") @db.Timestamptz(3)
+
+  user   User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  sense  VocabularySense @relation(fields: [senseId], references: [id], onDelete: Restrict)
+  answer StudyAnswer     @relation(fields: [studyAnswerId], references: [id], onDelete: Restrict)
+
+  @@index([userId, senseId, reviewedAt(sort: Desc)])
+  @@map("review_logs")
+}
+
+// ------------------ ENGAGEMENT (5) ------------------
+
+model UserDailyActivity {
+  userId                String   @map("user_id") @db.Uuid
+  activityDate          DateTime @map("activity_date") @db.Date
+  qualifyingSessions    Int      @default(0) @map("qualifying_sessions")
+  qualifyingReviewCount Int      @default(0) @map("qualifying_review_count")
+  firstQualifiedAt      DateTime @map("first_qualified_at") @db.Timestamptz(3)
+  lastQualifiedAt       DateTime @map("last_qualified_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@id([userId, activityDate])
+  @@index([activityDate])
+  @@map("user_daily_activity")
+}
+
+model XpEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  source         XpSource
+  studySessionId String?  @unique @map("study_session_id") @db.Uuid
+  achievementId  String?  @map("achievement_id") @db.Uuid
+  delta          Int
+  description    String?
+  occurredAt     DateTime @default(now()) @map("occurred_at") @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  studySession StudySession? @relation(fields: [studySessionId], references: [id], onDelete: Restrict)
+  achievement  Achievement?  @relation(fields: [achievementId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, achievementId])
+  @@index([userId, occurredAt(sort: Desc)])
+  @@index([occurredAt(sort: Desc), userId])
+  @@map("xp_events")
+}
+
+model UserStats {
+  userId            String    @id @map("user_id") @db.Uuid
+  // 32-bit integer safely serializes as JSON in NestJS (guard overflow in service).
+  xpTotal           Int       @default(0) @map("xp_total")
+  currentStreak     Int       @default(0) @map("current_streak")
+  longestStreak     Int       @default(0) @map("longest_streak")
+  lastQualifiedDate DateTime? @map("last_qualified_date") @db.Date
+  completedSessions Int       @default(0) @map("completed_sessions")
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([xpTotal(sort: Desc), userId])
+  @@map("user_stats")
+}
+
+model Achievement {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique @db.VarChar(80)
+  title       String   @db.VarChar(160)
+  description String
+  ruleKind    String   @map("rule_kind") @db.VarChar(64)
+  ruleConfig  Json     @map("rule_config")
+  xpReward    Int      @default(0) @map("xp_reward")
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  earnedBy UserAchievement[]
+  xpEvents XpEvent[]
+
+  @@map("achievements")
+}
+
+model UserAchievement {
+  userId        String   @map("user_id") @db.Uuid
+  achievementId String   @map("achievement_id") @db.Uuid
+  awardedAt     DateTime @default(now()) @map("awarded_at") @db.Timestamptz(3)
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  achievement Achievement @relation(fields: [achievementId], references: [id], onDelete: Restrict)
+
+  @@id([userId, achievementId])
+  @@index([awardedAt(sort: Desc)])
+  @@map("user_achievements")
+}
+
+// ------------------ COMMUNITY / ADMIN (2) ------------------
+
+model ContentReport {
+  id             String       @id @default(uuid()) @db.Uuid
+  reporterId     String       @map("reporter_id") @db.Uuid
+  deckId         String       @map("deck_id") @db.Uuid
+  reason         String       @db.VarChar(64)
+  details        String?
+  status         ReportStatus @default(OPEN)
+  resolvedById   String?      @map("resolved_by_id") @db.Uuid
+  resolutionNote String?      @map("resolution_note")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt     DateTime?    @map("resolved_at") @db.Timestamptz(3)
+
+  reporter   User  @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: Restrict)
+  deck       Deck  @relation(fields: [deckId], references: [id], onDelete: Restrict)
+  resolvedBy User? @relation("ReportResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([deckId, status])
+  @@index([reporterId, createdAt(sort: Desc)])
+  @@map("content_reports")
+}
+
+model AdminAuditLog {
+  id           String   @id @default(uuid()) @db.Uuid
+  actorAdminId String?  @map("actor_admin_id") @db.Uuid
+  action       String   @db.VarChar(100)
+  targetType   String   @map("target_type") @db.VarChar(64)
+  targetId     String   @map("target_id") @db.Uuid
+  metadata     Json?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  actorAdmin User? @relation(fields: [actorAdminId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@map("admin_audit_logs")
+}
+
+// ------------------ APPLICATION SETTINGS (1) ------------------
+
+// Admin-managed public configuration, e.g. {key: 'community.facebook_url', value: 'https://...'}
+// Never store secrets in this table: the frontend may read approved public keys.
+model SystemSetting {
+  key         String   @id @db.VarChar(120)
+  value       Json
+  description String?
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@index([updatedAt(sort: Desc)])
+  @@map("system_settings")
+}
+

@@ -44,6 +44,7 @@ Thumbs.db
 # Prisma
 prisma/*.db
 prisma/*.db-journal
+apps/api/generated/
 
 # Docker / Local data
 .docker/
