@@ -175,8 +175,48 @@ try {
     [userId],
   );
   assert.equal(finalStats.rows[0].completed_sessions, 4);
+
+  // 4. Two concurrent first-time publish calls on the same PRIVATE deck before any
+  // snapshot exists -> must serialize on source deck lock and return identical snapshot ID.
+  const publishDeckId = randomUUID();
+  await pool.query(
+    `INSERT INTO decks (id, owner_user_id, title, visibility, kind, updated_at)
+      VALUES ($1, $2, 'Concurrent Publish Deck', 'PRIVATE', 'USER', clock_timestamp())`,
+    [publishDeckId, userId],
+  );
+  await pool.query(
+    `INSERT INTO deck_items (id, deck_id, sense_id, position)
+      VALUES ($1, $2, $3, 1)`,
+    [randomUUID(), publishDeckId, senseId],
+  );
+
+  async function publishOnce() {
+    const client = await pool.connect();
+    try {
+      const res = await client.query(
+        `SELECT vocabstudy_publish_deck_copy($1::uuid, $2::uuid) AS public_deck_id`,
+        [publishDeckId, userId],
+      );
+      return res.rows[0].public_deck_id;
+    } finally {
+      client.release();
+    }
+  }
+
+  const [pubA, pubB] = await Promise.all([publishOnce(), publishOnce()]);
+  assert.ok(pubA && pubB, 'Both concurrent publish calls must return a snapshot ID');
+  assert.equal(pubA, pubB, 'Concurrent first-time publish calls must return the same snapshot ID');
+  assert.notEqual(pubA, publishDeckId, 'Published deck must be separate from PRIVATE source deck');
+
+  const snapshotCount = await pool.query(
+    `SELECT count(*)::int AS n FROM decks
+      WHERE original_deck_id = $1 AND is_publication_snapshot = true AND archived_at IS NULL`,
+    [publishDeckId],
+  );
+  assert.equal(snapshotCount.rows[0].n, 1, 'Exactly one active public snapshot must exist');
+
   console.log(
-    'PASS v1.6: duplicate completion, different sessions, cap, monotone timestamps, lock wait',
+    'PASS v1.6: duplicate completion, different sessions, cap, monotone timestamps, lock wait, concurrent first-time publish',
   );
 } finally {
   await pool.end();

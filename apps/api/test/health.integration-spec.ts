@@ -56,6 +56,6 @@ describe('API & PostgreSQL Integration (Real DB)', () => {
         AND table_name <> '_prisma_migrations'
     `;
 
-    expect(Number(tables[0]?.count ?? 0)).toBe(28);
+    expect(Number(tables[0]?.count ?? 0)).toBe(30);
   });
 });

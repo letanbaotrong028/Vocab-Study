@@ -109,6 +109,18 @@ enum ReportStatus {
   REJECTED
 }
 
+enum MediaPurpose {
+  AVATAR
+  DECK_COVER
+  ROADMAP_COVER
+}
+
+enum MediaStatus {
+  PENDING
+  CONFIRMED
+  DELETED
+}
+
 // ------------------ IDENTITY / AUTH (5) ------------------
 
 model User {
@@ -144,6 +156,8 @@ model User {
   reportsResolved    ContentReport[]     @relation("ReportResolver")
   adminAuditLogs     AdminAuditLog[]
   settingsUpdated    SystemSetting[]
+  idempotencyRecords IdempotencyRecord[]
+  mediaAssets        MediaAsset[]
 
   @@index([status, createdAt])
   @@map("users")
@@ -677,5 +691,45 @@ model SystemSetting {
 
   @@index([updatedAt(sort: Desc)])
   @@map("system_settings")
+}
+
+// ------------------ INFRASTRUCTURE: IDEMPOTENCY & MEDIA (2) ------------------
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  action         String   @db.VarChar(64)
+  idempotencyKey String   @map("idempotency_key") @db.VarChar(100)
+  requestHash    String   @map("request_hash") @db.VarChar(64)
+  responseStatus Int      @map("response_status")
+  resourceId     String?  @map("resource_id") @db.Uuid
+  responseBody   Json?    @map("response_body")
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, action, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+model MediaAsset {
+  id          String       @id @default(uuid()) @db.Uuid
+  ownerUserId String       @map("owner_user_id") @db.Uuid
+  purpose     MediaPurpose
+  status      MediaStatus  @default(PENDING)
+  objectKey   String       @unique @map("object_key") @db.VarChar(512)
+  publicUrl   String?      @map("public_url")
+  mimeType    String       @map("mime_type") @db.VarChar(64)
+  sizeBytes   Int          @map("size_bytes")
+  confirmedAt DateTime?    @map("confirmed_at") @db.Timestamptz(3)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  owner User @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+
+  @@index([ownerUserId, status, createdAt(sort: Desc)])
+  @@map("media_assets")
 }
 
