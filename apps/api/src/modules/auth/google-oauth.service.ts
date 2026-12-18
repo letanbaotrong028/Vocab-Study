@@ -4,11 +4,14 @@ import { OAuth2Client } from 'google-auth-library';
 import { normalizeEmail } from '../../common/utils/crypto.util';
 import { GOOGLE_ALLOWED_ISSUERS } from './auth.constants';
 
+export const GOOGLE_TOKEN_MAX_CLOCK_SKEW_SECONDS = 300;
+
 export interface VerifiedGoogleIdentity {
   sub: string;
   email: string;
   displayName: string;
   avatarUrl: string | null;
+  iat?: number;
 }
 
 @Injectable()
@@ -26,7 +29,7 @@ export class GoogleOAuthService {
    * 1. Cryptographic signature (Google JWKS via google-auth-library)
    * 2. issuer in ['accounts.google.com', 'https://accounts.google.com']
    * 3. audience === GOOGLE_CLIENT_ID
-   * 4. token expiration (exp > now)
+   * 4. token timestamps: valid iat (not too far in future, iat < exp) and exp > now
    * 5. email_verified === true
    */
   async verifyIdToken(idToken: string): Promise<VerifiedGoogleIdentity> {
@@ -67,6 +70,16 @@ export class GoogleOAuthService {
       throw new UnauthorizedException('Google ID token đã hết hạn');
     }
 
+    if (
+      typeof payload.iat !== 'number' ||
+      !Number.isFinite(payload.iat) ||
+      payload.iat <= 0 ||
+      payload.iat > nowSeconds + GOOGLE_TOKEN_MAX_CLOCK_SKEW_SECONDS ||
+      payload.iat >= payload.exp
+    ) {
+      throw new UnauthorizedException('Google ID token có thời điểm phát hành (iat) không hợp lệ');
+    }
+
     if (payload.email_verified !== true) {
       throw new UnauthorizedException('Email tài khoản Google chưa được xác minh');
     }
@@ -90,6 +103,7 @@ export class GoogleOAuthService {
       email: normalizedEmail,
       displayName,
       avatarUrl,
+      iat: payload.iat,
     };
   }
 }

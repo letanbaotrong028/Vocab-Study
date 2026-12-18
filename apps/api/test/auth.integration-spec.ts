@@ -576,4 +576,50 @@ describe('Authentication Module Integration (Real PostgreSQL)', () => {
       .expect(200);
     expect(countResetEmails()).toBe(1);
   });
+
+  it('8. Concurrent wrong OTP verification attempts atomically enforce maxAttempts (5) without exceeding limit', async () => {
+    const email = `auth-conc-verify-${randomUUID().slice(0, 8)}@example.com`;
+    createdEmails.push(email);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/register')
+      .send({ displayName: 'Concurrent Verify', email, password: 'ConcVerify1!' })
+      .expect(201);
+
+    const realOtp = lastOtpFor(email, 'VERIFY_EMAIL');
+    const wrongOtp = realOtp === '000000' ? '999999' : '000000';
+
+    // Fire 8 simultaneous wrong OTP verification requests
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        request(app.getHttpServer())
+          .post('/api/v1/auth/verify-email')
+          .send({ email, otp: wrongOtp }),
+      ),
+    );
+
+    const statusCounts = responses.reduce<Record<number, number>>((acc, res) => {
+      acc[res.status] = (acc[res.status] ?? 0) + 1;
+      return acc;
+    }, {});
+
+    // Strictly 4 wrong attempts return 400; the 5th attempt and all subsequent 3 attempts return 429
+    expect(statusCounts[400]).toBe(4);
+    expect(statusCounts[429]).toBe(4);
+
+    // Challenge row must record failedAttempts === 5 (never > 5)
+    const challenge = await prisma.authChallenge.findFirstOrThrow({
+      where: { targetEmail: email, purpose: 'VERIFY_EMAIL' },
+      orderBy: { createdAt: 'desc' },
+      select: { failedAttempts: true, consumedAt: true },
+    });
+    expect(challenge.failedAttempts).toBe(5);
+    expect(challenge.consumedAt).toBeNull();
+
+    // Even submitting the real OTP afterward must be blocked with 429
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/verify-email')
+      .send({ email, otp: realOtp })
+      .expect(429);
+  });
 });

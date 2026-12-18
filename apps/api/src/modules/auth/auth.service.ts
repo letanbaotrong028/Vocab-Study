@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import type { Prisma } from '../../../generated/prisma/client';
 import type { ChallengePurpose, Theme, UserRole } from '../../../generated/prisma/enums';
 import type { JwtAccessPayload } from '../../common/interfaces/auth-user.interface';
 import {
@@ -162,61 +163,55 @@ export class AuthService {
 
   async verifyEmail(dto: VerifyEmailDto, meta: RequestSessionMeta): Promise<AuthSessionBundle> {
     const email = normalizeEmail(dto.email);
-    const challenge = await this.validateOtpChallenge(email, 'VERIFY_EMAIL', dto.otp);
-
-    const now = new Date();
     const rawRefreshToken = generateOpaqueRefreshToken();
     const refreshDigest = this.computeRefreshDigest(rawRefreshToken);
     const refreshExpiresAt = this.computeRefreshExpiry();
 
-    const activated = await this.prisma.$transaction(async (tx) => {
-      const consumed = await tx.authChallenge.updateMany({
-        where: { id: challenge.id, consumedAt: null },
-        data: { consumedAt: now },
-      });
-      if (consumed.count === 0) {
-        throw new BadRequestException('Mã OTP đã được sử dụng');
-      }
+    const activated = await this.executeWithVerifiedOtp(
+      email,
+      'VERIFY_EMAIL',
+      dto.otp,
+      async (tx, now) => {
+        const user = await tx.user.findUnique({
+          where: { email },
+          select: {
+            id: true,
+            email: true,
+            displayName: true,
+            avatarUrl: true,
+            role: true,
+            status: true,
+            preferences: { select: { theme: true } },
+          },
+        });
 
-      const user = await tx.user.findUnique({
-        where: { email },
-        select: {
-          id: true,
-          email: true,
-          displayName: true,
-          avatarUrl: true,
-          role: true,
-          status: true,
-          preferences: { select: { theme: true } },
-        },
-      });
+        if (!user || user.status !== 'PENDING_VERIFICATION') {
+          throw new BadRequestException('Tài khoản không ở trạng thái chờ xác minh');
+        }
 
-      if (!user || user.status !== 'PENDING_VERIFICATION') {
-        throw new BadRequestException('Tài khoản không ở trạng thái chờ xác minh');
-      }
+        await tx.user.update({
+          where: { id: user.id },
+          data: {
+            status: 'ACTIVE',
+            emailVerifiedAt: now,
+          },
+        });
 
-      await tx.user.update({
-        where: { id: user.id },
-        data: {
-          status: 'ACTIVE',
-          emailVerifiedAt: now,
-        },
-      });
+        const session = await tx.authSession.create({
+          data: {
+            userId: user.id,
+            refreshTokenDigest: refreshDigest,
+            userAgent: meta.userAgent,
+            ipAddress: meta.ipAddress,
+            expiresAt: refreshExpiresAt,
+            lastSeenAt: now,
+          },
+          select: { id: true },
+        });
 
-      const session = await tx.authSession.create({
-        data: {
-          userId: user.id,
-          refreshTokenDigest: refreshDigest,
-          userAgent: meta.userAgent,
-          ipAddress: meta.ipAddress,
-          expiresAt: refreshExpiresAt,
-          lastSeenAt: now,
-        },
-        select: { id: true },
-      });
-
-      return { user, sessionId: session.id };
-    });
+        return { user, sessionId: session.id };
+      },
+    );
 
     return this.buildAuthBundle(activated.user, activated.sessionId, rawRefreshToken);
   }
@@ -608,20 +603,9 @@ export class AuthService {
 
   async resetPassword(dto: ResetPasswordDto): Promise<MessageResponseDto> {
     const email = normalizeEmail(dto.email);
-    const challenge = await this.validateOtpChallenge(email, 'RESET_PASSWORD', dto.otp);
-
-    const now = new Date();
     const newPasswordHash = hashPassword(dto.newPassword);
 
-    await this.prisma.$transaction(async (tx) => {
-      const consumed = await tx.authChallenge.updateMany({
-        where: { id: challenge.id, consumedAt: null },
-        data: { consumedAt: now },
-      });
-      if (consumed.count === 0) {
-        throw new BadRequestException('Mã OTP đã được sử dụng');
-      }
-
+    await this.executeWithVerifiedOtp(email, 'RESET_PASSWORD', dto.otp, async (tx, now) => {
       const user = await tx.user.findUnique({
         where: { email },
         select: { id: true, status: true },
@@ -745,66 +729,109 @@ export class AuthService {
     }
   }
 
-  private async validateOtpChallenge(
+  private async executeWithVerifiedOtp<T>(
     email: string,
     purpose: ChallengePurpose,
     otp: string,
-  ): Promise<{ id: string }> {
+    onValid: (tx: Prisma.TransactionClient, now: Date) => Promise<T>,
+  ): Promise<T> {
     const maxAttempts = this.configService.get<number>('OTP_MAX_ATTEMPTS', 5);
     const otpPepper = this.configService.getOrThrow<string>('OTP_PEPPER');
 
-    const challenge = await this.prisma.authChallenge.findFirst({
-      where: { targetEmail: email, purpose, consumedAt: null },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        codeDigest: true,
-        expiresAt: true,
-        failedAttempts: true,
-      },
+    type LockedChallengeRow = {
+      id: string;
+      code_digest: string;
+      expires_at: Date;
+      failed_attempts: number;
+    };
+
+    type OtpOutcome =
+      | { kind: 'NOT_FOUND' }
+      | { kind: 'EXPIRED' }
+      | { kind: 'LOCKED' }
+      | { kind: 'WRONG_OTP' }
+      | { kind: 'VALID'; data: T };
+
+    // Serialize concurrent OTP verification attempts per (email, purpose) and lock the challenge row.
+    // IMPORTANT: Never throw inside this transaction after incrementing failed_attempts;
+    // return the outcome so PostgreSQL COMMITS the increment first, then throw outside.
+    const outcome: OtpOutcome = await this.prisma.$transaction(async (tx) => {
+      const lockKey = `auth-otp-verify|${email}|${purpose}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+
+      const rows = await tx.$queryRaw<LockedChallengeRow[]>`
+        SELECT id, code_digest, expires_at, failed_attempts
+        FROM auth_challenges
+        WHERE target_email = ${email}
+          AND purpose = ${purpose}::"ChallengePurpose"
+          AND consumed_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 1
+        FOR UPDATE
+      `;
+
+      const challenge = rows[0];
+      if (!challenge) {
+        return { kind: 'NOT_FOUND' };
+      }
+
+      const now = new Date();
+      if (challenge.expires_at <= now) {
+        return { kind: 'EXPIRED' };
+      }
+
+      if (challenge.failed_attempts >= maxAttempts) {
+        return { kind: 'LOCKED' };
+      }
+
+      const isMatch = verifyOtpHash(
+        otpPepper,
+        challenge.id,
+        email,
+        purpose,
+        otp,
+        challenge.code_digest,
+      );
+      if (!isMatch) {
+        const updatedRows = await tx.$queryRaw<Array<{ failed_attempts: number }>>`
+          UPDATE auth_challenges
+          SET failed_attempts = failed_attempts + 1
+          WHERE id = ${challenge.id}::uuid
+            AND consumed_at IS NULL
+            AND failed_attempts < ${maxAttempts}
+          RETURNING failed_attempts
+        `;
+        const newAttempts = updatedRows[0]?.failed_attempts ?? maxAttempts;
+        return { kind: newAttempts >= maxAttempts ? 'LOCKED' : 'WRONG_OTP' };
+      }
+
+      const consumed = await tx.authChallenge.updateMany({
+        where: { id: challenge.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (consumed.count === 0) {
+        return { kind: 'NOT_FOUND' };
+      }
+
+      const data = await onValid(tx, now);
+      return { kind: 'VALID', data };
     });
 
-    if (!challenge) {
-      throw new BadRequestException('Mã OTP không hợp lệ hoặc đã hết hạn');
-    }
-
-    if (challenge.expiresAt <= new Date()) {
-      throw new BadRequestException('Mã OTP đã hết hạn. Vui lòng yêu cầu mã mới');
-    }
-
-    if (challenge.failedAttempts >= maxAttempts) {
-      throw new HttpException(
-        'Bạn đã nhập sai mã OTP quá số lần cho phép. Vui lòng yêu cầu mã mới',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
-    const isMatch = verifyOtpHash(
-      otpPepper,
-      challenge.id,
-      email,
-      purpose,
-      otp,
-      challenge.codeDigest,
-    );
-    if (!isMatch) {
-      const updated = await this.prisma.authChallenge.update({
-        where: { id: challenge.id },
-        data: { failedAttempts: { increment: 1 } },
-        select: { failedAttempts: true },
-      });
-
-      if (updated.failedAttempts >= maxAttempts) {
+    switch (outcome.kind) {
+      case 'NOT_FOUND':
+        throw new BadRequestException('Mã OTP không hợp lệ hoặc đã hết hạn');
+      case 'EXPIRED':
+        throw new BadRequestException('Mã OTP đã hết hạn. Vui lòng yêu cầu mã mới');
+      case 'LOCKED':
         throw new HttpException(
           'Bạn đã nhập sai mã OTP quá số lần cho phép. Vui lòng yêu cầu mã mới',
           HttpStatus.TOO_MANY_REQUESTS,
         );
-      }
-
-      throw new BadRequestException('Mã OTP không chính xác');
+      case 'WRONG_OTP':
+        throw new BadRequestException('Mã OTP không chính xác');
+      case 'VALID':
+        return outcome.data;
     }
-
-    return { id: challenge.id };
   }
 
   private async buildAuthBundle(
