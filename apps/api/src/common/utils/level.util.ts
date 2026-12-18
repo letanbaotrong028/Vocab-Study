@@ -39,4 +39,3 @@ export function getLevelProgress(xpTotal: number): LevelProgress {
     xpToNextLevel: Math.max(0, nextLevelXp - safeXp),
   };
 }
-

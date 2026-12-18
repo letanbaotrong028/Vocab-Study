@@ -2,6 +2,7 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 
@@ -16,6 +17,7 @@ async function bootstrap(): Promise<void> {
   const swaggerEnabled = configService.get<boolean>('SWAGGER_ENABLED', true);
 
   app.setGlobalPrefix(apiPrefix);
+  app.use(cookieParser());
 
   const corsOrigins = corsOriginRaw
     .split(',')
@@ -59,6 +61,12 @@ async function bootstrap(): Promise<void> {
         },
         'bearer',
       )
+      .addCookieAuth('vocabstudy_refresh_token', {
+        type: 'apiKey',
+        in: 'cookie',
+        name: 'vocabstudy_refresh_token',
+        description: 'HttpOnly Refresh Token cookie (tự động gắn qua Set-Cookie khi đăng nhập)',
+      })
       .addTag('Health', 'Kiểm tra trạng thái API và kết nối cơ sở dữ liệu')
       .addTag('Auth', 'Đăng ký, xác minh OTP email, đăng nhập, Google Sign-In, quên mật khẩu')
       .addTag('Users', 'Hồ sơ cá nhân, cài đặt theme, thống kê')
@@ -75,6 +83,7 @@ async function bootstrap(): Promise<void> {
     SwaggerModule.setup('api/docs', app, document, {
       swaggerOptions: {
         persistAuthorization: true,
+        withCredentials: true,
       },
     });
   }

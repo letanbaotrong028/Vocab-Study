@@ -355,10 +355,20 @@ async function ensureOfficialDeck(
 }
 
 async function main(): Promise<void> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Refusing to run development seed in production (NODE_ENV=production). ' +
+        'Admin/Demo accounts with dev credentials must never be seeded in production.',
+    );
+  }
+
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
     throw new Error('DATABASE_URL is required to run prisma/seed.ts');
   }
+
+  const adminDevPassword = process.env.SEED_ADMIN_PASSWORD ?? 'Admin@VocabStudy123!';
+  const demoDevPassword = process.env.SEED_DEMO_PASSWORD ?? 'Demo@VocabStudy123!';
 
   const pool = new Pool({ connectionString });
   const adapter = new PrismaPg(pool);
@@ -374,7 +384,7 @@ async function main(): Promise<void> {
       create: {
         email: 'admin@vocabstudy.local',
         displayName: 'VocabStudy Admin',
-        passwordHash: hashPassword('Admin@VocabStudy123!'),
+        passwordHash: hashPassword(adminDevPassword),
         role: 'ADMIN',
         status: 'ACTIVE',
         emailVerifiedAt: now,
@@ -395,7 +405,7 @@ async function main(): Promise<void> {
       create: {
         email: 'demo@vocabstudy.local',
         displayName: 'Demo Learner',
-        passwordHash: hashPassword('Demo@VocabStudy123!'),
+        passwordHash: hashPassword(demoDevPassword),
         role: 'USER',
         status: 'ACTIVE',
         emailVerifiedAt: now,

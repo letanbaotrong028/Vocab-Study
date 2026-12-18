@@ -39,4 +39,3 @@ describe('level.util (Unit)', () => {
     });
   });
 });
-
