@@ -9,6 +9,7 @@ import {
   Max,
   Min,
   MinLength,
+  ValidateIf,
   validateSync,
 } from 'class-validator';
 
@@ -105,12 +106,27 @@ export class EnvironmentVariables {
   @IsOptional()
   OTP_RESEND_COOLDOWN_SECONDS: number = 60;
 
+  @Transform(toOptionalNumber(5))
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  @IsOptional()
+  OTP_MAX_SENDS_PER_HOUR: number = 5;
+
+  @Transform(toOptionalNumber(10))
+  @IsInt()
+  @Min(1)
+  @Max(200)
+  @IsOptional()
+  OTP_MAX_SENDS_PER_DAY: number = 10;
+
   @IsString()
   @IsOptional()
   GOOGLE_CLIENT_ID?: string;
 
+  @ValidateIf((env: EnvironmentVariables) => env.NODE_ENV === NodeEnvironment.Production)
   @IsString()
-  @IsOptional()
+  @IsNotEmpty({ message: 'SMTP_HOST is required in production' })
   SMTP_HOST?: string;
 
   @Transform(toOptionalNumber(587))
@@ -128,8 +144,9 @@ export class EnvironmentVariables {
   @IsOptional()
   SMTP_PASS?: string;
 
+  @ValidateIf((env: EnvironmentVariables) => env.NODE_ENV === NodeEnvironment.Production)
   @IsString()
-  @IsOptional()
+  @IsNotEmpty({ message: 'SMTP_FROM is required in production' })
   SMTP_FROM?: string;
 }
 
@@ -147,6 +164,12 @@ export function validateEnvironment(config: Record<string, unknown>): Environmen
       .map((err) => `${err.property}: ${Object.values(err.constraints ?? {}).join(', ')}`)
       .join('; ');
     throw new Error(`Invalid environment configuration: ${details}`);
+  }
+
+  if (validatedConfig.OTP_MAX_SENDS_PER_DAY < validatedConfig.OTP_MAX_SENDS_PER_HOUR) {
+    throw new Error(
+      'Invalid environment configuration: OTP_MAX_SENDS_PER_DAY must be >= OTP_MAX_SENDS_PER_HOUR',
+    );
   }
 
   return validatedConfig;

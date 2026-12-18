@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import nodemailer, { type Transporter } from 'nodemailer';
 import type { ChallengePurpose } from '../../../generated/prisma/enums';
@@ -17,13 +17,14 @@ export class AuthMailService {
   private readonly fromAddress: string;
 
   constructor(private readonly configService: ConfigService) {
-    const smtpHost = this.configService.get<string>('SMTP_HOST');
+    const smtpHost = this.configService.get<string>('SMTP_HOST')?.trim();
     const smtpPort = this.configService.get<number>('SMTP_PORT', 587);
-    const smtpUser = this.configService.get<string>('SMTP_USER');
+    const smtpUser = this.configService.get<string>('SMTP_USER')?.trim();
     const smtpPass = this.configService.get<string>('SMTP_PASS');
 
     this.fromAddress =
-      this.configService.get<string>('SMTP_FROM') || 'VocabStudy <no-reply@vocabstudy.local>';
+      this.configService.get<string>('SMTP_FROM')?.trim() ||
+      'VocabStudy <no-reply@vocabstudy.local>';
 
     if (smtpHost) {
       this.transporter = nodemailer.createTransport({
@@ -54,21 +55,34 @@ export class AuthMailService {
     ].join('\n');
 
     if (this.transporter) {
-      await this.transporter.sendMail({
-        from: this.fromAddress,
-        to: params.to,
-        subject,
-        text,
-      });
+      try {
+        await this.transporter.sendMail({
+          from: this.fromAddress,
+          to: params.to,
+          subject,
+          text,
+        });
+      } catch (error) {
+        this.logger.error(
+          `SMTP delivery failed for purpose=${params.purpose}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        throw new ServiceUnavailableException(
+          'Không thể gửi email OTP lúc này. Vui lòng thử lại sau.',
+        );
+      }
       return;
     }
 
     const nodeEnv = this.configService.get<string>('NODE_ENV', 'development');
     if (nodeEnv === 'production') {
       this.logger.error(
-        `SMTP_HOST is not configured in production; OTP email for ${params.purpose} was not delivered.`,
+        `SMTP_HOST is not configured in production; refusing to fake OTP delivery for ${params.purpose}.`,
       );
-      return;
+      throw new ServiceUnavailableException(
+        'Dịch vụ gửi email chưa được cấu hình trên máy chủ. Vui lòng thử lại sau.',
+      );
     }
 
     this.logger.log(

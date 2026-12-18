@@ -40,6 +40,7 @@ import type { RegisterDto } from './dto/register.dto';
 import type { ResetPasswordDto } from './dto/reset-password.dto';
 import type { VerifyEmailDto } from './dto/verify-email.dto';
 import { GoogleOAuthService } from './google-oauth.service';
+import { evaluateOtpIssuancePolicy } from './otp-rate-limit.util';
 
 export interface RequestSessionMeta {
   ipAddress: string | null;
@@ -88,8 +89,9 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + otpTtlMinutes * 60 * 1000);
     const codeDigest = hashOtp(otpPepper, challengeId, email, 'VERIFY_EMAIL', otp);
 
+    let createdUserId: string;
     try {
-      await this.prisma.$transaction(async (tx) => {
+      createdUserId = await this.prisma.$transaction(async (tx) => {
         const user = await tx.user.create({
           data: {
             email,
@@ -121,6 +123,8 @@ export class AuthService {
             expiresAt,
           },
         });
+
+        return user.id;
       });
     } catch (error) {
       if (this.isPrismaUniqueViolation(error)) {
@@ -129,12 +133,25 @@ export class AuthService {
       throw error;
     }
 
-    await this.mailService.sendOtpEmail({
-      to: email,
-      otp,
-      purpose: 'VERIFY_EMAIL',
-      expiresMinutes: otpTtlMinutes,
-    });
+    try {
+      await this.mailService.sendOtpEmail({
+        to: email,
+        otp,
+        purpose: 'VERIFY_EMAIL',
+        expiresMinutes: otpTtlMinutes,
+      });
+    } catch (mailError) {
+      // Do not leave a half-registered unverified user behind when OTP delivery fails.
+      await this.prisma
+        .$transaction(async (tx) => {
+          await tx.userStats.deleteMany({ where: { userId: createdUserId } });
+          await tx.user.deleteMany({
+            where: { id: createdUserId, status: 'PENDING_VERIFICATION' },
+          });
+        })
+        .catch(() => undefined);
+      throw mailError;
+    }
 
     return {
       message: AUTH_MESSAGES.REGISTER_SUCCESS,
@@ -436,70 +453,81 @@ export class AuthService {
     }
 
     const digest = this.computeRefreshDigest(rawRefreshToken);
-    const session = await this.prisma.authSession.findUnique({
+    const initialLookup = await this.prisma.authSession.findUnique({
       where: { refreshTokenDigest: digest },
-      select: {
-        id: true,
-        userId: true,
-        revokedAt: true,
-        expiresAt: true,
-        user: {
-          select: {
-            id: true,
-            email: true,
-            role: true,
-            status: true,
-          },
-        },
-      },
+      select: { id: true, userId: true },
     });
 
-    if (!session) {
+    if (!initialLookup) {
       throw new UnauthorizedException('Refresh token không hợp lệ');
-    }
-
-    const now = new Date();
-
-    // Refresh token reuse detection: a previously rotated/revoked token was replayed!
-    if (session.revokedAt !== null) {
-      this.logger.warn(
-        `Refresh token reuse detected for userId=${session.userId}; revoking all active sessions.`,
-      );
-      await this.prisma.authSession.updateMany({
-        where: { userId: session.userId, revokedAt: null },
-        data: { revokedAt: now },
-      });
-      throw new UnauthorizedException('Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại');
-    }
-
-    if (session.expiresAt <= now || session.user.status !== 'ACTIVE') {
-      await this.prisma.authSession.updateMany({
-        where: { id: session.id, revokedAt: null },
-        data: { revokedAt: now },
-      });
-      throw new UnauthorizedException('Phiên đăng nhập đã hết hạn hoặc tài khoản không hoạt động');
     }
 
     const nextRawRefreshToken = generateOpaqueRefreshToken();
     const nextRefreshDigest = this.computeRefreshDigest(nextRawRefreshToken);
     const nextExpiresAt = this.computeRefreshExpiry();
 
-    const rotatedSession = await this.prisma.$transaction(async (tx) => {
-      const revokedOld = await tx.authSession.updateMany({
-        where: { id: session.id, revokedAt: null },
-        data: { revokedAt: now, lastSeenAt: now },
+    // Serialize all refresh attempts for this user so concurrent replays cannot race.
+    // IMPORTANT: Never throw inside the transaction after revoking sessions — return
+    // the outcome so the revocation COMMITS first, then throw outside the transaction.
+    type RefreshTxOutcome =
+      | { kind: 'REUSE_DETECTED'; userId: string }
+      | { kind: 'EXPIRED_OR_INACTIVE' }
+      | {
+          kind: 'ROTATED';
+          newSessionId: string;
+          user: { id: string; email: string; role: UserRole };
+        };
+
+    const outcome: RefreshTxOutcome = await this.prisma.$transaction(async (tx) => {
+      const lockKey = `auth-refresh|${initialLookup.userId}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+
+      const now = new Date();
+      const session = await tx.authSession.findUnique({
+        where: { id: initialLookup.id },
+        select: {
+          id: true,
+          userId: true,
+          revokedAt: true,
+          expiresAt: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              role: true,
+              status: true,
+            },
+          },
+        },
       });
 
-      if (revokedOld.count === 0) {
-        // Concurrent replay race detected: revoke all sessions of this user.
+      if (!session) {
+        return { kind: 'EXPIRED_OR_INACTIVE' };
+      }
+
+      // Refresh token reuse detection: a previously rotated/revoked token was replayed!
+      if (session.revokedAt !== null) {
         await tx.authSession.updateMany({
           where: { userId: session.userId, revokedAt: null },
           data: { revokedAt: now },
         });
-        throw new UnauthorizedException('Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại');
+        return { kind: 'REUSE_DETECTED', userId: session.userId };
       }
 
-      return tx.authSession.create({
+      if (session.expiresAt <= now || session.user.status !== 'ACTIVE') {
+        await tx.authSession.updateMany({
+          where: { id: session.id, revokedAt: null },
+          data: { revokedAt: now },
+        });
+        return { kind: 'EXPIRED_OR_INACTIVE' };
+      }
+
+      await tx.authSession.update({
+        where: { id: session.id },
+        data: { revokedAt: now, lastSeenAt: now },
+      });
+
+      const created = await tx.authSession.create({
         data: {
           userId: session.userId,
           refreshTokenDigest: nextRefreshDigest,
@@ -510,13 +538,34 @@ export class AuthService {
         },
         select: { id: true },
       });
+
+      return {
+        kind: 'ROTATED',
+        newSessionId: created.id,
+        user: {
+          id: session.user.id,
+          email: session.user.email,
+          role: session.user.role,
+        },
+      };
     });
 
+    if (outcome.kind === 'REUSE_DETECTED') {
+      this.logger.warn(
+        `Refresh token reuse detected for userId=${outcome.userId}; all active sessions revoked.`,
+      );
+      throw new UnauthorizedException('Phiên đăng nhập không hợp lệ, vui lòng đăng nhập lại');
+    }
+
+    if (outcome.kind === 'EXPIRED_OR_INACTIVE') {
+      throw new UnauthorizedException('Phiên đăng nhập đã hết hạn hoặc tài khoản không hoạt động');
+    }
+
     const { accessToken, expiresIn } = await this.signAccessToken({
-      sub: session.user.id,
-      email: session.user.email,
-      role: session.user.role,
-      sid: rotatedSession.id,
+      sub: outcome.user.id,
+      email: outcome.user.email,
+      role: outcome.user.role,
+      sid: outcome.newSessionId,
     });
 
     return {
@@ -602,29 +651,61 @@ export class AuthService {
     purpose: ChallengePurpose,
   ): Promise<void> {
     const cooldownSeconds = this.configService.get<number>('OTP_RESEND_COOLDOWN_SECONDS', 60);
-    const latestChallenge = await this.prisma.authChallenge.findFirst({
-      where: { targetEmail: email, purpose },
-      orderBy: { createdAt: 'desc' },
-      select: { createdAt: true },
-    });
-
-    const now = new Date();
-    if (
-      latestChallenge &&
-      cooldownSeconds > 0 &&
-      now.getTime() - latestChallenge.createdAt.getTime() < cooldownSeconds * 1000
-    ) {
-      return;
-    }
-
-    const otp = generateNumericOtp(6);
-    const challengeId = randomUUID();
+    const maxSendsPerHour = this.configService.get<number>('OTP_MAX_SENDS_PER_HOUR', 5);
+    const maxSendsPerDay = this.configService.get<number>('OTP_MAX_SENDS_PER_DAY', 10);
     const otpTtlMinutes = this.configService.get<number>('OTP_TTL_MINUTES', 10);
     const otpPepper = this.configService.getOrThrow<string>('OTP_PEPPER');
-    const expiresAt = new Date(now.getTime() + otpTtlMinutes * 60 * 1000);
-    const codeDigest = hashOtp(otpPepper, challengeId, email, purpose, otp);
 
-    await this.prisma.$transaction(async (tx) => {
+    // Acquire a transaction-scoped advisory lock per (userId, purpose) BEFORE evaluating
+    // progressive backoff and hourly/daily quotas so concurrent requests cannot race past limits.
+    const issued = await this.prisma.$transaction(async (tx) => {
+      const lockKey = `auth-otp|${userId}|${purpose}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+
+      const now = new Date();
+      const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+      const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
+      const recentChallenges = await tx.authChallenge.findMany({
+        where: {
+          targetEmail: email,
+          purpose,
+          createdAt: { gte: oneDayAgo },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true },
+        take: maxSendsPerDay,
+      });
+
+      const sendsInLastDay = recentChallenges.length;
+      const sendsInLastHour = recentChallenges.filter((c) => c.createdAt >= oneHourAgo).length;
+      const decision = evaluateOtpIssuancePolicy({
+        now,
+        latestCreatedAt: recentChallenges[0]?.createdAt ?? null,
+        sendsInLastHour,
+        sendsInLastDay,
+        baseCooldownSeconds: cooldownSeconds,
+        maxSendsPerHour,
+        maxSendsPerDay,
+      });
+
+      if (!decision.allowed) {
+        if (
+          decision.reason === 'HOURLY_QUOTA_EXCEEDED' ||
+          decision.reason === 'DAILY_QUOTA_EXCEEDED'
+        ) {
+          this.logger.warn(
+            `OTP issuance suppressed (${decision.reason}) for userId=${userId} purpose=${purpose}`,
+          );
+        }
+        return null;
+      }
+
+      const otp = generateNumericOtp(6);
+      const challengeId = randomUUID();
+      const expiresAt = new Date(now.getTime() + otpTtlMinutes * 60 * 1000);
+      const codeDigest = hashOtp(otpPepper, challengeId, email, purpose, otp);
+
       await tx.authChallenge.updateMany({
         where: { targetEmail: email, purpose, consumedAt: null },
         data: { consumedAt: now },
@@ -640,14 +721,28 @@ export class AuthService {
           expiresAt,
         },
       });
+
+      return { challengeId, otp };
     });
 
-    await this.mailService.sendOtpEmail({
-      to: email,
-      otp,
-      purpose,
-      expiresMinutes: otpTtlMinutes,
-    });
+    if (!issued) {
+      return;
+    }
+
+    try {
+      await this.mailService.sendOtpEmail({
+        to: email,
+        otp: issued.otp,
+        purpose,
+        expiresMinutes: otpTtlMinutes,
+      });
+    } catch (mailError) {
+      // Remove unsent challenge so user is not blocked by cooldown on retry.
+      await this.prisma.authChallenge
+        .deleteMany({ where: { id: issued.challengeId } })
+        .catch(() => undefined);
+      throw mailError;
+    }
   }
 
   private async validateOtpChallenge(

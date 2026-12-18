@@ -35,7 +35,10 @@
     "db:validate": "npm run db:validate --prefix apps/api",
     "db:generate": "npm run db:generate --prefix apps/api",
     "db:migrate:status": "npm run db:migrate:status --prefix apps/api",
-    "db:seed": "npm run db:seed --prefix apps/api"
+    "db:seed": "npm run db:seed --prefix apps/api",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f api web",
+    "docker:ps": "docker compose ps"
   }
 }
-

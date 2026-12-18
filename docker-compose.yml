@@ -13,13 +13,80 @@ services:
       - vocabstudy_pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vocabstudy} -d ${POSTGRES_DB:-vocabstudy}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/api.Dockerfile
+    container_name: vocabstudy-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 3001
+      API_PREFIX: ${API_PREFIX:-api/v1}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+      RUN_DEV_SEED: ${RUN_DEV_SEED:-true}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-vocabstudy}:${POSTGRES_PASSWORD:-vocabstudy_dev_password}@postgres:5432/${POSTGRES_DB:-vocabstudy}?schema=public
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-vocabstudy-local-dev-jwt-access-secret-key-2026-32chars}
+      JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+      REFRESH_TOKEN_TTL_DAYS: ${REFRESH_TOKEN_TTL_DAYS:-30}
+      OTP_PEPPER: ${OTP_PEPPER:-vocabstudy-local-dev-otp-hmac-pepper-key-2026-32chars}
+      REFRESH_TOKEN_PEPPER: ${REFRESH_TOKEN_PEPPER:-vocabstudy-local-dev-refresh-hmac-pepper-2026-32chars}
+      OTP_TTL_MINUTES: ${OTP_TTL_MINUTES:-10}
+      OTP_MAX_ATTEMPTS: ${OTP_MAX_ATTEMPTS:-5}
+      OTP_RESEND_COOLDOWN_SECONDS: ${OTP_RESEND_COOLDOWN_SECONDS:-60}
+      OTP_MAX_SENDS_PER_HOUR: ${OTP_MAX_SENDS_PER_HOUR:-5}
+      OTP_MAX_SENDS_PER_DAY: ${OTP_MAX_SENDS_PER_DAY:-10}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-VocabStudy <no-reply@vocabstudy.local>}
+    ports:
+      - "${API_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/api/v1/health >/dev/null 2>&1 || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 15s
+
+  web:
+    build:
+      context: .
+      dockerfile: infra/docker/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3001/api/v1}
+        NEXT_PUBLIC_SWAGGER_URL: ${NEXT_PUBLIC_SWAGGER_URL:-http://localhost:3001/api/docs}
+    container_name: vocabstudy-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3001/api/v1}
+      NEXT_PUBLIC_SWAGGER_URL: ${NEXT_PUBLIC_SWAGGER_URL:-http://localhost:3001/api/docs}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
 
   swagger-ui:
     image: swaggerapi/swagger-ui:latest
     container_name: vocabstudy-swagger-preview
+    profiles: ["spec-preview"]
     restart: unless-stopped
     ports:
       - "${SWAGGER_PREVIEW_PORT:-8080}:8080"
@@ -31,4 +98,3 @@ services:
 
 volumes:
   vocabstudy_pgdata:
-

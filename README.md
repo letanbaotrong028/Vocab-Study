@@ -28,7 +28,24 @@ VocabStudy/
 └── package.json            # Root scripts điều phối cả 2 ứng dụng
 ```
 
-## Chạy 2 ứng dụng độc lập
+## Chạy cả dự án chỉ với 1 câu lệnh (Docker Compose)
+
+Bật **Docker Desktop**, rồi chạy đúng 1 lệnh ở thư mục gốc:
+```bash
+docker compose up -d --build
+```
+*(hoặc `npm.cmd run docker:up`)*
+
+Hệ thống tự động khởi chạy **PostgreSQL 16 → tự chạy Prisma migration + seed dữ liệu mẫu (dev) → Backend NestJS + Swagger → Frontend Next.js**:
+- **Web App (Frontend):** `http://localhost:3000`
+- **Swagger UI (Test API trực tiếp):** `http://localhost:3001/api/docs`
+- **API Health:** `http://localhost:3001/api/v1/health`
+- Xem log OTP khi test đăng ký: `docker compose logs -f api`
+- Tắt toàn bộ stack: `docker compose down`
+
+---
+
+## Chạy 2 ứng dụng độc lập (Dev watch mode trên máy)
 
 ### 1. Cài dependencies
 ```bash

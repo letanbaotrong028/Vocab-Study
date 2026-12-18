@@ -8,7 +8,7 @@ describe('validateEnvironment (Unit)', () => {
     REFRESH_TOKEN_PEPPER: 'test-refresh-pepper-secret-at-least-32-chars',
   };
 
-  it('applies safe defaults when optional variables are omitted', () => {
+  it('applies safe defaults when optional variables are omitted in development', () => {
     const result = validateEnvironment(validBase);
 
     expect(result.NODE_ENV).toBe(NodeEnvironment.Development);
@@ -22,19 +22,31 @@ describe('validateEnvironment (Unit)', () => {
     expect(result.OTP_TTL_MINUTES).toBe(10);
     expect(result.OTP_MAX_ATTEMPTS).toBe(5);
     expect(result.OTP_RESEND_COOLDOWN_SECONDS).toBe(60);
+    expect(result.OTP_MAX_SENDS_PER_HOUR).toBe(5);
+    expect(result.OTP_MAX_SENDS_PER_DAY).toBe(10);
   });
 
-  it('parses custom PORT and SWAGGER_ENABLED=false correctly', () => {
+  it('requires SMTP_HOST and SMTP_FROM in production and fails fast when missing', () => {
+    expect(() =>
+      validateEnvironment({
+        ...validBase,
+        NODE_ENV: 'production',
+      }),
+    ).toThrow('Invalid environment configuration');
+
     const result = validateEnvironment({
       ...validBase,
       NODE_ENV: 'production',
       PORT: '4000',
       SWAGGER_ENABLED: 'false',
+      SMTP_HOST: 'smtp.resend.com',
+      SMTP_FROM: 'VocabStudy <no-reply@vocabstudy.vn>',
     });
 
     expect(result.NODE_ENV).toBe(NodeEnvironment.Production);
     expect(result.PORT).toBe(4000);
     expect(result.SWAGGER_ENABLED).toBe(false);
+    expect(result.SMTP_HOST).toBe('smtp.resend.com');
   });
 
   it('throws when DATABASE_URL or auth secrets are missing or too short', () => {
@@ -54,5 +66,15 @@ describe('validateEnvironment (Unit)', () => {
         PORT: '99999',
       }),
     ).toThrow('Invalid environment configuration');
+  });
+
+  it('throws when OTP_MAX_SENDS_PER_DAY is smaller than OTP_MAX_SENDS_PER_HOUR', () => {
+    expect(() =>
+      validateEnvironment({
+        ...validBase,
+        OTP_MAX_SENDS_PER_HOUR: '8',
+        OTP_MAX_SENDS_PER_DAY: '5',
+      }),
+    ).toThrow('OTP_MAX_SENDS_PER_DAY must be >= OTP_MAX_SENDS_PER_HOUR');
   });
 });
