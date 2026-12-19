@@ -44,6 +44,13 @@ import type {
 
 const SMALLINT_MAX = 32767;
 
+const ACTIVE_PUBLIC_DECK_WHERE: Prisma.DeckWhereInput = {
+  visibility: 'PUBLIC',
+  moderationStatus: 'ACTIVE',
+  archivedAt: null,
+  owner: { status: 'ACTIVE' },
+};
+
 @Injectable()
 export class VocabularyService {
   constructor(private readonly prisma: PrismaService) {}
@@ -79,14 +86,15 @@ export class VocabularyService {
 
       const senseWhere: Prisma.VocabularySenseWhereInput = {
         archivedAt: null,
-        entry: {
-          archivedAt: null,
-          OR: [
-            { visibility: 'GLOBAL', ownerUserId: null },
-            { ownerUserId: userId },
-            { visibility: 'PUBLIC', owner: { status: 'ACTIVE' } },
-          ],
-        },
+        entry: { archivedAt: null },
+        OR: [
+          { entry: { visibility: 'GLOBAL', ownerUserId: null } },
+          { entry: { visibility: 'PRIVATE', ownerUserId: userId } },
+          {
+            entry: { visibility: 'PUBLIC', owner: { status: 'ACTIVE' } },
+            deckItems: { some: { deck: ACTIVE_PUBLIC_DECK_WHERE } },
+          },
+        ],
         ...(query.partOfSpeech ? { partOfSpeech: query.partOfSpeech } : {}),
         ...(savedAndClauses.length > 0 ? { AND: savedAndClauses } : {}),
       };
@@ -214,46 +222,88 @@ export class VocabularyService {
   ): Promise<LookupVocabularyResponseDto> {
     const normalizedQuery = query.q.trim().toLowerCase();
     const limit = query.limit ?? 10;
+    const escaped = this.escapeSqlLikePattern(normalizedQuery);
+    const containsPattern = `%${escaped}%`;
+    const prefixPattern = `${escaped}%`;
 
-    const visibilityScope: Prisma.VocabularyEntryWhereInput = user
-      ? {
-          OR: [
-            { visibility: 'GLOBAL', ownerUserId: null },
-            { visibility: 'PRIVATE', ownerUserId: user.id },
-          ],
-        }
-      : { visibility: 'GLOBAL', ownerUserId: null };
+    // Rank exact -> prefix -> substring + pg_trgm similarity inside PostgreSQL BEFORE LIMIT
+    // so an exact match is never truncated out when many substring matches precede it alphabetically.
+    const matchedRows = user
+      ? await this.prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT ve.id
+          FROM vocabulary_entries ve
+          WHERE ve.archived_at IS NULL
+            AND ve.language = ${query.language}
+            AND ve.normalized_term LIKE ${containsPattern} ESCAPE '!'
+            AND (
+              (ve.visibility = 'GLOBAL' AND ve.owner_user_id IS NULL)
+              OR (ve.visibility = 'PRIVATE' AND ve.owner_user_id = ${user.id}::uuid)
+            )
+            AND EXISTS (
+              SELECT 1 FROM vocabulary_senses vs
+              WHERE vs.entry_id = ve.id AND vs.archived_at IS NULL
+            )
+          ORDER BY
+            CASE
+              WHEN ve.normalized_term = ${normalizedQuery} THEN 0
+              WHEN ve.normalized_term LIKE ${prefixPattern} ESCAPE '!' THEN 1
+              ELSE 2
+            END ASC,
+            similarity(ve.normalized_term, ${normalizedQuery}) DESC,
+            CASE WHEN ve.visibility = 'GLOBAL' THEN 0 ELSE 1 END ASC,
+            ve.normalized_term ASC,
+            ve.id ASC
+          LIMIT ${limit}
+        `
+      : await this.prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT ve.id
+          FROM vocabulary_entries ve
+          WHERE ve.archived_at IS NULL
+            AND ve.language = ${query.language}
+            AND ve.normalized_term LIKE ${containsPattern} ESCAPE '!'
+            AND ve.visibility = 'GLOBAL'
+            AND ve.owner_user_id IS NULL
+            AND EXISTS (
+              SELECT 1 FROM vocabulary_senses vs
+              WHERE vs.entry_id = ve.id AND vs.archived_at IS NULL
+            )
+          ORDER BY
+            CASE
+              WHEN ve.normalized_term = ${normalizedQuery} THEN 0
+              WHEN ve.normalized_term LIKE ${prefixPattern} ESCAPE '!' THEN 1
+              ELSE 2
+            END ASC,
+            similarity(ve.normalized_term, ${normalizedQuery}) DESC,
+            ve.normalized_term ASC,
+            ve.id ASC
+          LIMIT ${limit}
+        `;
 
-    // Fetch a slightly larger candidate pool so exact and prefix matches rank cleanly first.
-    const candidates = await this.prisma.vocabularyEntry.findMany({
-      where: {
-        archivedAt: null,
-        language: query.language,
-        normalizedTerm: { contains: normalizedQuery },
-        senses: { some: { archivedAt: null } },
-        ...visibilityScope,
-      },
-      orderBy: [{ normalizedTerm: 'asc' }, { id: 'asc' }],
-      take: Math.min(limit * 3, 100),
-      select: this.buildEntryDetailSelect(user?.id),
+    if (matchedRows.length === 0) {
+      return {
+        query: query.q.trim(),
+        items: [],
+      };
+    }
+
+    const orderedIds = matchedRows.map((row) => row.id);
+    const entries = await this.prisma.vocabularyEntry.findMany({
+      where: { id: { in: orderedIds } },
+      select: this.buildEntryDetailSelect(user?.id, false),
     });
+    const entryById = new Map(entries.map((entry) => [entry.id, entry]));
 
-    const ranked = [...candidates].sort((a, b) => {
-      const rankA = this.computeLookupRank(a.normalizedTerm, normalizedQuery);
-      const rankB = this.computeLookupRank(b.normalizedTerm, normalizedQuery);
-      if (rankA !== rankB) {
-        return rankA - rankB;
+    const orderedItems: VocabularyEntryDetailResponseDto[] = [];
+    for (const id of orderedIds) {
+      const entry = entryById.get(id);
+      if (entry) {
+        orderedItems.push(this.mapEntryDetail(user?.id, entry));
       }
-      // Prefer GLOBAL before PRIVATE on exact tie
-      if (a.visibility !== b.visibility) {
-        return a.visibility === 'GLOBAL' ? -1 : 1;
-      }
-      return a.normalizedTerm.localeCompare(b.normalizedTerm);
-    });
+    }
 
     return {
       query: query.q.trim(),
-      items: ranked.slice(0, limit).map((entry) => this.mapEntryDetail(user?.id, entry)),
+      items: orderedItems,
     };
   }
 
@@ -261,30 +311,38 @@ export class VocabularyService {
     user: AuthUser | undefined,
     entryId: string,
   ): Promise<VocabularyEntryDetailResponseDto> {
-    const entry = await this.prisma.vocabularyEntry.findUnique({
+    const header = await this.prisma.vocabularyEntry.findUnique({
       where: { id: entryId },
       select: {
-        ...this.buildEntryDetailSelect(user?.id),
+        id: true,
+        visibility: true,
+        ownerUserId: true,
         archivedAt: true,
         owner: { select: { status: true } },
       },
     });
 
-    if (!entry || entry.archivedAt !== null) {
+    if (!header || header.archivedAt !== null) {
       throw new NotFoundException('Không tìm thấy mục từ vựng');
     }
 
     const canRead =
-      entry.visibility === 'GLOBAL' ||
-      (entry.visibility === 'PRIVATE' && Boolean(user && entry.ownerUserId === user.id)) ||
-      (entry.visibility === 'PUBLIC' && entry.owner?.status === 'ACTIVE');
+      header.visibility === 'GLOBAL' ||
+      (header.visibility === 'PRIVATE' && Boolean(user && header.ownerUserId === user.id)) ||
+      (header.visibility === 'PUBLIC' && header.owner?.status === 'ACTIVE');
 
     if (!canRead) {
       throw new NotFoundException('Không tìm thấy mục từ vựng');
     }
 
-    if (entry.visibility === 'PUBLIC' && entry.ownerUserId !== user?.id) {
-      await this.assertPublicEntryNotHiddenByModeration(entry.id);
+    const activePublicOnly = header.visibility === 'PUBLIC';
+    const entry = await this.prisma.vocabularyEntry.findUnique({
+      where: { id: entryId },
+      select: this.buildEntryDetailSelect(user?.id, activePublicOnly),
+    });
+
+    if (!entry || (activePublicOnly && entry.senses.length === 0)) {
+      throw new NotFoundException('Không tìm thấy mục từ vựng');
     }
 
     return this.mapEntryDetail(user?.id, entry);
@@ -792,6 +850,11 @@ export class VocabularyService {
             owner: { select: { status: true } },
           },
         },
+        deckItems: {
+          where: { deck: ACTIVE_PUBLIC_DECK_WHERE },
+          select: { id: true },
+          take: 1,
+        },
       },
     });
 
@@ -802,14 +865,12 @@ export class VocabularyService {
     const canAccess =
       sense.entry.visibility === 'GLOBAL' ||
       (sense.entry.visibility === 'PRIVATE' && sense.entry.ownerUserId === userId) ||
-      (sense.entry.visibility === 'PUBLIC' && sense.entry.owner?.status === 'ACTIVE');
+      (sense.entry.visibility === 'PUBLIC' &&
+        sense.entry.owner?.status === 'ACTIVE' &&
+        sense.deckItems.length > 0);
 
     if (!canAccess) {
       throw new NotFoundException('Không tìm thấy nghĩa từ vựng');
-    }
-
-    if (sense.entry.visibility === 'PUBLIC' && sense.entry.ownerUserId !== userId) {
-      await this.assertPublicEntryNotHiddenByModeration(sense.entryId);
     }
 
     const saved = await this.prisma.userVocabulary.upsert({
@@ -1234,13 +1295,14 @@ export class VocabularyService {
         OR: [
           {
             savedBy: { some: { userId } },
-            entry: {
-              OR: [
-                { visibility: 'GLOBAL', ownerUserId: null },
-                { ownerUserId: userId },
-                { visibility: 'PUBLIC', owner: { status: 'ACTIVE' } },
-              ],
-            },
+            OR: [
+              { entry: { visibility: 'GLOBAL', ownerUserId: null } },
+              { entry: { visibility: 'PRIVATE', ownerUserId: userId } },
+              {
+                entry: { visibility: 'PUBLIC', owner: { status: 'ACTIVE' } },
+                deckItems: { some: { deck: ACTIVE_PUBLIC_DECK_WHERE } },
+              },
+            ],
           },
           {
             entry: { ownerUserId: userId, visibility: 'PRIVATE', archivedAt: null },
@@ -1280,31 +1342,6 @@ export class VocabularyService {
     }
 
     return serializeVocabularyToCsv(rows);
-  }
-
-  private async assertPublicEntryNotHiddenByModeration(entryId: string): Promise<void> {
-    const [moderatedDeckCount, activePublicDeckCount] = await Promise.all([
-      this.prisma.deckItem.count({
-        where: {
-          sense: { entryId },
-          deck: { moderationStatus: { in: ['HIDDEN', 'REMOVED'] } },
-        },
-      }),
-      this.prisma.deckItem.count({
-        where: {
-          sense: { entryId },
-          deck: {
-            visibility: 'PUBLIC',
-            moderationStatus: 'ACTIVE',
-            archivedAt: null,
-          },
-        },
-      }),
-    ]);
-
-    if (moderatedDeckCount > 0 && activePublicDeckCount === 0) {
-      throw new NotFoundException('Không tìm thấy mục từ vựng');
-    }
   }
 
   private async assertOwnedPrivateSourceDeckExists(deckId: string, userId: string): Promise<void> {
@@ -1492,7 +1529,7 @@ export class VocabularyService {
     };
   }
 
-  private buildEntryDetailSelect(userId: string | undefined) {
+  private buildEntryDetailSelect(userId: string | undefined, activePublicOnly: boolean) {
     return {
       id: true,
       ownerUserId: true,
@@ -1506,7 +1543,12 @@ export class VocabularyService {
       createdAt: true,
       updatedAt: true,
       senses: {
-        where: { archivedAt: null },
+        where: activePublicOnly
+          ? {
+              archivedAt: null,
+              deckItems: { some: { deck: ACTIVE_PUBLIC_DECK_WHERE } },
+            }
+          : { archivedAt: null },
         orderBy: [{ senseOrder: 'asc' as const }, { id: 'asc' as const }],
         select: {
           id: true,
@@ -1666,10 +1708,8 @@ export class VocabularyService {
     };
   }
 
-  private computeLookupRank(normalizedTerm: string, query: string): number {
-    if (normalizedTerm === query) return 0;
-    if (normalizedTerm.startsWith(query)) return 1;
-    return 2;
+  private escapeSqlLikePattern(value: string): string {
+    return value.replace(/[!%_]/g, (ch) => `!${ch}`);
   }
 
   private sanitizeStringList(items: string[] | undefined): string[] {

@@ -553,4 +553,173 @@ describe('Vocabulary Module Integration (Real PostgreSQL)', () => {
       .query({ deckId: deckA.id })
       .expect(404);
   });
+
+  it('6. Republish hides deprecated PUBLIC snapshot senses from detail/saved/save/export while preserving DB history (P1)', async () => {
+    const userA = await createVerifiedUser('repub-a');
+    const userB = await createVerifiedUser('repub-b');
+
+    const sourceDeck = await prisma.deck.create({
+      data: {
+        ownerUserId: userA.id,
+        kind: 'USER',
+        title: 'Republish Visibility Deck',
+        visibility: 'PRIVATE',
+      },
+      select: { id: true },
+    });
+
+    const created = await request(app.getHttpServer())
+      .post('/api/v1/vocabulary/entries')
+      .set('Authorization', `Bearer ${userA.accessToken}`)
+      .send({
+        term: `repubterm-${randomUUID().slice(0, 6)}`,
+        sense: {
+          partOfSpeech: 'noun',
+          meaningVi: 'nghĩa phiên bản 1',
+          examples: [{ sentenceEn: 'Version 1 example.' }],
+        },
+        deckId: sourceDeck.id,
+      })
+      .expect(201);
+    const privateSenseId = created.body.createdSense.id as string;
+
+    // Publish v1 snapshot
+    const pubV1 = await prisma.$queryRaw<Array<{ vocabstudy_publish_deck_copy: string }>>`
+      SELECT vocabstudy_publish_deck_copy(${sourceDeck.id}::uuid, ${userA.id}::uuid)
+    `;
+    const publicDeckV1Id = pubV1[0].vocabstudy_publish_deck_copy;
+
+    const v1Item = await prisma.deckItem.findFirstOrThrow({
+      where: { deckId: publicDeckV1Id },
+      select: { senseId: true, sense: { select: { entryId: true } } },
+    });
+    const publicEntryId = v1Item.sense.entryId;
+    const v1SenseId = v1Item.senseId;
+
+    // User B saves v1 PUBLIC sense while v1 is active
+    await request(app.getHttpServer())
+      .put(`/api/v1/vocabulary/saved/${v1SenseId}`)
+      .set('Authorization', `Bearer ${userB.accessToken}`)
+      .send({ personalNote: 'Lưu từ bản v1' })
+      .expect(200);
+
+    // User A edits PRIVATE sense & republishes v2
+    await request(app.getHttpServer())
+      .patch(`/api/v1/vocabulary/senses/${privateSenseId}`)
+      .set('Authorization', `Bearer ${userA.accessToken}`)
+      .send({
+        meaningVi: 'nghĩa phiên bản 2 mới nhất',
+        examples: [{ sentenceEn: 'Version 2 updated example.' }],
+      })
+      .expect(200);
+
+    const repubV2 = await prisma.$queryRaw<Array<{ vocabstudy_republish_deck_copy: string }>>`
+      SELECT vocabstudy_republish_deck_copy(${sourceDeck.id}::uuid, ${userA.id}::uuid, ${`repub-${randomUUID().slice(0, 8)}`})
+    `;
+    const publicDeckV2Id = repubV2[0].vocabstudy_republish_deck_copy;
+
+    const v2Item = await prisma.deckItem.findFirstOrThrow({
+      where: { deckId: publicDeckV2Id },
+      select: { senseId: true },
+    });
+    const v2SenseId = v2Item.senseId;
+    expect(v2SenseId).not.toBe(v1SenseId);
+
+    // 1) Guest reads PUBLIC entry detail -> ONLY sees active v2 sense (never deprecated v1 sense!)
+    const guestDetail = await request(app.getHttpServer())
+      .get(`/api/v1/vocabulary/entries/${publicEntryId}`)
+      .expect(200);
+    expect(guestDetail.body.senses).toHaveLength(1);
+    expect(guestDetail.body.senses[0].id).toBe(v2SenseId);
+    expect(guestDetail.body.senses[0].meaningVi).toBe('nghĩa phiên bản 2 mới nhất');
+    expect(guestDetail.body.senses[0].examples[0].sentenceEn).toBe('Version 2 updated example.');
+
+    // 2) Old v1 sense STILL exists intact in PostgreSQL for historical references
+    const oldSenseRow = await prisma.vocabularySense.findUnique({
+      where: { id: v1SenseId },
+      select: { id: true, meaningVi: true, archivedAt: true },
+    });
+    expect(oldSenseRow).toEqual({
+      id: v1SenseId,
+      meaningVi: 'nghĩa phiên bản 1',
+      archivedAt: null,
+    });
+
+    // 3) Deprecated v1 sense no longer appears in User B's scope=saved or CSV export, and cannot be saved again
+    const userBSaved = await request(app.getHttpServer())
+      .get('/api/v1/vocabulary')
+      .set('Authorization', `Bearer ${userB.accessToken}`)
+      .query({ scope: 'saved' })
+      .expect(200);
+    expect(userBSaved.body.items.map((i: { senseId: string }) => i.senseId)).not.toContain(
+      v1SenseId,
+    );
+
+    await request(app.getHttpServer())
+      .put(`/api/v1/vocabulary/saved/${v1SenseId}`)
+      .set('Authorization', `Bearer ${userB.accessToken}`)
+      .send({ personalNote: 'cố lưu bản cũ' })
+      .expect(404);
+
+    const userBExport = await request(app.getHttpServer())
+      .get('/api/v1/vocabulary/export-csv')
+      .set('Authorization', `Bearer ${userB.accessToken}`)
+      .expect(200);
+    expect(userBExport.text).not.toContain('nghĩa phiên bản 1');
+
+    // 4) If v2 snapshot is also hidden/archived (no active PUBLIC deck left), PUBLIC entry returns 404
+    await prisma.deck.update({
+      where: { id: publicDeckV2Id },
+      data: { moderationStatus: 'HIDDEN' },
+    });
+    await request(app.getHttpServer())
+      .get(`/api/v1/vocabulary/entries/${publicEntryId}`)
+      .expect(404);
+  });
+
+  it('7. GET /vocabulary/lookup ranks exact match first even when > 30 substring matches precede it alphabetically (P2)', async () => {
+    const stem = `zrank${randomUUID().slice(0, 6)}`;
+
+    // Seed 35 GLOBAL entries that sort alphabetically BEFORE `stem` (`aa01<stem>` .. `aa35<stem>`)
+    // PLUS 1 exact match `stem` (which starts with `z` so it comes AFTER all 35 alphabetically!)
+    const distractorIds: string[] = [];
+    for (let i = 1; i <= 35; i += 1) {
+      const padded = String(i).padStart(2, '0');
+      const term = `aa${padded}${stem}`;
+      const entry = await prisma.vocabularyEntry.create({
+        data: {
+          ownerUserId: null,
+          term,
+          normalizedTerm: term,
+          language: 'en',
+          visibility: 'GLOBAL',
+          senses: { create: { senseOrder: 1, meaningVi: `distractor ${i}` } },
+        },
+        select: { id: true },
+      });
+      distractorIds.push(entry.id);
+    }
+
+    const exactEntry = await prisma.vocabularyEntry.create({
+      data: {
+        ownerUserId: null,
+        term: stem,
+        normalizedTerm: stem,
+        language: 'en',
+        visibility: 'GLOBAL',
+        senses: { create: { senseOrder: 1, meaningVi: 'khớp chính xác' } },
+      },
+      select: { id: true },
+    });
+    createdGlobalEntryIds.push(...distractorIds, exactEntry.id);
+
+    const lookupRes = await request(app.getHttpServer())
+      .get('/api/v1/vocabulary/lookup')
+      .query({ q: stem, limit: 10 })
+      .expect(200);
+
+    expect(lookupRes.body.items).toHaveLength(10);
+    expect(lookupRes.body.items[0].id).toBe(exactEntry.id);
+    expect(lookupRes.body.items[0].term).toBe(stem);
+  });
 });
