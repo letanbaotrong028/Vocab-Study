@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -36,8 +37,15 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
   const createdDeckIds: string[] = [];
   const createdSessionIds: string[] = [];
   const createdEntryIds: string[] = [];
+  let testMediaDir: string;
+  let previousMediaLocalDir: string | undefined;
 
   beforeAll(async () => {
+    // Isolate test media files in an OS temp directory so dev `.local-media/` is never touched.
+    testMediaDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vocabstudy-media-test-'));
+    previousMediaLocalDir = process.env.MEDIA_LOCAL_DIR;
+    process.env.MEDIA_LOCAL_DIR = testMediaDir;
+
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     })
@@ -103,7 +111,14 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     }
 
-    await fs.rm(path.resolve(process.cwd(), '.local-media'), { recursive: true, force: true });
+    if (testMediaDir) {
+      await fs.rm(testMediaDir, { recursive: true, force: true });
+    }
+    if (previousMediaLocalDir === undefined) {
+      delete process.env.MEDIA_LOCAL_DIR;
+    } else {
+      process.env.MEDIA_LOCAL_DIR = previousMediaLocalDir;
+    }
     await app.close();
   });
 
@@ -323,6 +338,11 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       .send(VALID_PNG_BYTES)
       .expect(200);
 
+    // Unconfirmed (PENDING) file must NOT be publicly readable yet (404)
+    await request(app.getHttpServer())
+      .get(`/api/v1/media/local-files/${validPresign.body.mediaId}`)
+      .expect(404);
+
     // User B cannot confirm User A's upload (403)
     await request(app.getHttpServer())
       .post('/api/v1/media/confirm')
@@ -336,7 +356,24 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       .set('Authorization', `Bearer ${userA.accessToken}`)
       .send({ mediaId: validPresign.body.mediaId })
       .expect(200);
-    expect(confirmRes.body.url).toMatch(/^https:\/\//);
+    expect(confirmRes.body.url).toContain(`/api/v1/media/local-files/${validPresign.body.mediaId}`);
+
+    // Confirmed URL must actually serve HTTP 200 with exact PNG bytes and nosniff header
+    const confirmedUrlPath = new URL(confirmRes.body.url).pathname;
+    const downloadRes = await request(app.getHttpServer())
+      .get(confirmedUrlPath)
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on('end', () => callback(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    expect(downloadRes.headers['content-type']).toContain('image/png');
+    expect(downloadRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(Buffer.compare(downloadRes.body as Buffer, VALID_PNG_BYTES)).toBe(0);
 
     const confirmRepeatRes = await request(app.getHttpServer())
       .post('/api/v1/media/confirm')
@@ -378,11 +415,13 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       .set('Authorization', `Bearer ${userB.accessToken}`)
       .expect(403);
 
-    // User A deletes media -> 204 AND clears own avatarUrl to null
+    // User A deletes media -> 204, clears own avatarUrl to null, and file URL returns 404
     await request(app.getHttpServer())
       .delete(`/api/v1/media/${validPresign.body.mediaId}`)
       .set('Authorization', `Bearer ${userA.accessToken}`)
       .expect(204);
+
+    await request(app.getHttpServer()).get(confirmedUrlPath).expect(404);
 
     const afterDeleteMe = await request(app.getHttpServer())
       .get('/api/v1/users/me')

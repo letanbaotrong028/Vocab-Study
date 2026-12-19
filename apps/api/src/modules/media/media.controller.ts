@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  Get,
   HttpCode,
   HttpStatus,
   Param,
@@ -11,6 +12,7 @@ import {
   Put,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -30,7 +32,7 @@ import {
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import type { AuthUser } from '../../common/interfaces/auth-user.interface';
@@ -98,6 +100,27 @@ export class MediaController {
       signature,
       bodyBuffer,
     });
+  }
+
+  @Get('local-files/:mediaId')
+  @ApiOperation({
+    summary:
+      '[Chỉ môi trường Dev/Test] Đọc tệp ảnh đã xác nhận trực tiếp để hiển thị trên trình duyệt',
+  })
+  @ApiOkResponse({ description: 'Trả nội dung nhị phân ảnh với Content-Type tương ứng' })
+  @ApiNotFoundResponse({
+    description: 'Không tìm thấy ảnh đã xác nhận hoặc endpoint bị tắt ở production',
+  })
+  async getLocalFile(
+    @Param('mediaId', new ParseUUIDPipe()) mediaId: string,
+    @Res() res: Response,
+  ): Promise<void> {
+    const { buffer, mimeType } = await this.mediaService.readConfirmedLocalFile(mediaId);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.status(HttpStatus.OK).send(buffer);
   }
 
   @Post('confirm')

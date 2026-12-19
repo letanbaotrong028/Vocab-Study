@@ -108,7 +108,10 @@ export class MediaStorageService {
     return !this.isProduction && this.driver === MediaStorageDriver.Local;
   }
 
-  buildPublicUrl(objectKey: string): string {
+  buildPublicUrl(mediaId: string, objectKey: string): string {
+    if (this.driver === MediaStorageDriver.Local && !this.isProduction) {
+      return `${this.publicApiBaseUrl}/${this.apiPrefix}/media/local-files/${mediaId}`;
+    }
     const cleanKey = objectKey.replace(/^\/+/, '');
     return `${this.publicBaseUrl}/${cleanKey}`;
   }
@@ -192,6 +195,22 @@ export class MediaStorageService {
     const filePath = this.resolveSafeLocalPath(objectKey);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     await fs.writeFile(filePath, data);
+  }
+
+  async readLocalObject(objectKey: string): Promise<Buffer | null> {
+    if (!this.isLocalUploadEndpointEnabled()) {
+      return null;
+    }
+
+    const filePath = this.resolveSafeLocalPath(objectKey);
+    try {
+      return await fs.readFile(filePath);
+    } catch (error) {
+      if (this.isFsNotFoundError(error)) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async inspectObject(objectKey: string): Promise<InspectedStoredObject> {

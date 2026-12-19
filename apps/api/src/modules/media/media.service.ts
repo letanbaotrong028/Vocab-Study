@@ -224,7 +224,7 @@ export class MediaService {
       );
     }
 
-    const publicUrl = this.storage.buildPublicUrl(asset.objectKey);
+    const publicUrl = this.storage.buildPublicUrl(asset.id, asset.objectKey);
     const now = new Date();
 
     const updated = await this.prisma.mediaAsset.updateMany({
@@ -268,6 +268,32 @@ export class MediaService {
       mimeType: asset.mimeType,
       sizeBytes: inspected.sizeBytes,
     };
+  }
+
+  async readConfirmedLocalFile(mediaId: string): Promise<{ buffer: Buffer; mimeType: string }> {
+    if (!this.storage.isLocalUploadEndpointEnabled()) {
+      throw new NotFoundException('Endpoint đọc media cục bộ không khả dụng');
+    }
+
+    const asset = await this.prisma.mediaAsset.findUnique({
+      where: { id: mediaId },
+      select: {
+        status: true,
+        objectKey: true,
+        mimeType: true,
+      },
+    });
+
+    if (!asset || asset.status !== 'CONFIRMED') {
+      throw new NotFoundException('Không tìm thấy tệp ảnh đã xác nhận');
+    }
+
+    const buffer = await this.storage.readLocalObject(asset.objectKey);
+    if (!buffer) {
+      throw new NotFoundException('Tệp ảnh không còn tồn tại trên bộ nhớ cục bộ');
+    }
+
+    return { buffer, mimeType: asset.mimeType };
   }
 
   async deleteMedia(user: AuthUser, mediaId: string): Promise<void> {
@@ -357,12 +383,22 @@ export class MediaService {
       throw new BadRequestException('URL ảnh đại diện không đúng định dạng URL');
     }
 
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
-      throw new BadRequestException('URL ảnh đại diện bắt buộc dùng giao thức HTTPS an toàn');
+    if (parsed.username || parsed.password) {
+      throw new BadRequestException('URL ảnh đại diện không hợp lệ');
     }
 
     if (parsed.pathname.toLowerCase().endsWith('.svg')) {
       throw new UnprocessableEntityException('Không cho phép sử dụng tệp SVG làm ảnh đại diện');
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalDevHttp =
+      this.storage.isLocalUploadEndpointEnabled() &&
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+
+    if (!isHttps && !isLocalDevHttp) {
+      throw new BadRequestException('URL ảnh đại diện bắt buộc dùng giao thức HTTPS an toàn');
     }
 
     const ownedAsset = await this.prisma.mediaAsset.findFirst({
@@ -378,7 +414,7 @@ export class MediaService {
       return trimmed;
     }
 
-    if (this.allowedExternalHosts.has(parsed.hostname.toLowerCase())) {
+    if (isHttps && this.allowedExternalHosts.has(parsed.hostname.toLowerCase())) {
       return trimmed;
     }
 
