@@ -354,6 +354,13 @@ export class MediaService {
             data: { coverUrl: null },
           });
         }
+
+        if (user.role === 'ADMIN') {
+          await tx.learningPath.updateMany({
+            where: { coverUrl: asset.publicUrl },
+            data: { coverUrl: null },
+          });
+        }
       }
 
       await tx.mediaAsset.update({

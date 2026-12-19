@@ -37,6 +37,7 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
   const createdDeckIds: string[] = [];
   const createdSessionIds: string[] = [];
   const createdEntryIds: string[] = [];
+  const createdPathIds: string[] = [];
   let testMediaDir: string;
   let previousMediaLocalDir: string | undefined;
 
@@ -98,6 +99,9 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       await prisma.userWordProgress.deleteMany({ where: { userId: { in: createdUserIds } } });
       await prisma.userDailyActivity.deleteMany({ where: { userId: { in: createdUserIds } } });
       await prisma.deck.deleteMany({ where: { ownerUserId: { in: createdUserIds } } });
+    }
+    if (createdPathIds.length > 0) {
+      await prisma.learningPath.deleteMany({ where: { id: { in: createdPathIds } } });
     }
     if (createdDeckIds.length > 0) {
       await prisma.deck.deleteMany({ where: { id: { in: createdDeckIds } } });
@@ -428,6 +432,56 @@ describe('Users & Media Modules Integration (Real PostgreSQL)', () => {
       .set('Authorization', `Bearer ${userA.accessToken}`)
       .expect(200);
     expect(afterDeleteMe.body.avatarUrl).toBeNull();
+
+    // 2f. Admin deletes an active ROADMAP_COVER -> clears LearningPath.coverUrl atomically & returns 404 on GET
+    const adminUser = await registerAndVerifyUser('media-admin');
+    await prisma.user.update({ where: { id: adminUser.id }, data: { role: 'ADMIN' } });
+
+    const roadmapPresign = await request(app.getHttpServer())
+      .post('/api/v1/media/presign')
+      .set('Authorization', `Bearer ${adminUser.accessToken}`)
+      .send({
+        purpose: 'ROADMAP_COVER',
+        contentType: 'image/png',
+        sizeBytes: VALID_PNG_BYTES.length,
+      })
+      .expect(201);
+
+    const roadmapUploadUrl = new URL(roadmapPresign.body.uploadUrl);
+    await request(app.getHttpServer())
+      .put(roadmapUploadUrl.pathname + roadmapUploadUrl.search)
+      .set('Content-Type', 'image/png')
+      .send(VALID_PNG_BYTES)
+      .expect(200);
+
+    const roadmapConfirm = await request(app.getHttpServer())
+      .post('/api/v1/media/confirm')
+      .set('Authorization', `Bearer ${adminUser.accessToken}`)
+      .send({ mediaId: roadmapPresign.body.mediaId })
+      .expect(200);
+
+    const learningPath = await prisma.learningPath.create({
+      data: {
+        slug: `roadmap-cover-test-${randomUUID().slice(0, 8)}`,
+        title: 'Roadmap Cover Cleanup Test',
+        coverUrl: roadmapConfirm.body.url,
+        isPublished: false,
+      },
+      select: { id: true },
+    });
+    createdPathIds.push(learningPath.id);
+
+    await request(app.getHttpServer())
+      .delete(`/api/v1/media/${roadmapPresign.body.mediaId}`)
+      .set('Authorization', `Bearer ${adminUser.accessToken}`)
+      .expect(204);
+
+    const updatedPath = await prisma.learningPath.findUniqueOrThrow({
+      where: { id: learningPath.id },
+      select: { coverUrl: true },
+    });
+    expect(updatedPath.coverUrl).toBeNull();
+    await request(app.getHttpServer()).get(new URL(roadmapConfirm.body.url).pathname).expect(404);
   });
 
   it('3. POST /users/me/change-password revokes other sessions & allows Google-only first password', async () => {
