@@ -8,6 +8,7 @@ import { DecksModule } from './modules/decks/decks.module';
 import { GamificationModule } from './modules/gamification/gamification.module';
 import { HealthModule } from './modules/health/health.module';
 import { LearningModule } from './modules/learning/learning.module';
+import { MediaModule } from './modules/media/media.module';
 import { RoadmapsModule } from './modules/roadmaps/roadmaps.module';
 import { SrsModule } from './modules/srs/srs.module';
 import { UsersModule } from './modules/users/users.module';
@@ -37,6 +38,7 @@ import { PrismaModule } from './prisma/prisma.module';
     PrismaModule,
     HealthModule,
     AuthModule,
+    MediaModule,
     UsersModule,
     RoadmapsModule,
     DecksModule,

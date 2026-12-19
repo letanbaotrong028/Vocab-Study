@@ -629,6 +629,13 @@ export class AuthService {
     return { message: AUTH_MESSAGES.RESET_PASSWORD_SUCCESS };
   }
 
+  async issueAccountDeletionOtp(userId: string, email: string): Promise<number> {
+    const normalizedEmail = normalizeEmail(email);
+    await this.issueNewOtpIfAllowed(userId, normalizedEmail, 'DELETE_ACCOUNT');
+    const otpTtlMinutes = this.configService.get<number>('OTP_TTL_MINUTES', 10);
+    return otpTtlMinutes * 60;
+  }
+
   private async issueNewOtpIfAllowed(
     userId: string,
     email: string,
@@ -729,7 +736,7 @@ export class AuthService {
     }
   }
 
-  private async executeWithVerifiedOtp<T>(
+  async executeWithVerifiedOtp<T>(
     email: string,
     purpose: ChallengePurpose,
     otp: string,

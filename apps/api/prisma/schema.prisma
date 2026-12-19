@@ -40,6 +40,7 @@ enum OAuthProvider {
 enum ChallengePurpose {
   VERIFY_EMAIL
   RESET_PASSWORD
+  DELETE_ACCOUNT
 }
 
 enum VocabularyVisibility {

@@ -50,4 +50,5 @@ apps/api/generated/
 # Docker / Local data
 .docker/
 pgdata/
+.local-media/
 

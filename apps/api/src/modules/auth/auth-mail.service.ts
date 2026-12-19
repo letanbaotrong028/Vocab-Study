@@ -39,13 +39,22 @@ export class AuthMailService {
   }
 
   async sendOtpEmail(params: SendOtpEmailParams): Promise<void> {
-    const subject =
-      params.purpose === 'VERIFY_EMAIL'
-        ? '[VocabStudy] Mã xác minh tài khoản'
-        : '[VocabStudy] Mã đặt lại mật khẩu';
-
-    const actionLabel =
-      params.purpose === 'VERIFY_EMAIL' ? 'xác minh tài khoản' : 'đặt lại mật khẩu';
+    let subject: string;
+    let actionLabel: string;
+    switch (params.purpose) {
+      case 'VERIFY_EMAIL':
+        subject = '[VocabStudy] Mã xác minh tài khoản';
+        actionLabel = 'xác minh tài khoản';
+        break;
+      case 'RESET_PASSWORD':
+        subject = '[VocabStudy] Mã đặt lại mật khẩu';
+        actionLabel = 'đặt lại mật khẩu';
+        break;
+      case 'DELETE_ACCOUNT':
+        subject = '[VocabStudy] Mã xác nhận xóa tài khoản';
+        actionLabel = 'xác nhận xóa vĩnh viễn tài khoản';
+        break;
+    }
 
     const text = [
       `Xin chào,`,

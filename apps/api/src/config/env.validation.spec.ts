@@ -77,4 +77,30 @@ describe('validateEnvironment (Unit)', () => {
       }),
     ).toThrow('OTP_MAX_SENDS_PER_DAY must be >= OTP_MAX_SENDS_PER_HOUR');
   });
+
+  it('requires https:// for MEDIA_PUBLIC_BASE_URL and S3 credentials when MEDIA_STORAGE_DRIVER=s3', () => {
+    expect(() =>
+      validateEnvironment({
+        ...validBase,
+        MEDIA_PUBLIC_BASE_URL: 'http://insecure.local',
+      }),
+    ).toThrow('MEDIA_PUBLIC_BASE_URL must start with https://');
+
+    expect(() =>
+      validateEnvironment({
+        ...validBase,
+        MEDIA_STORAGE_DRIVER: 's3',
+      }),
+    ).toThrow('S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required');
+
+    const validS3 = validateEnvironment({
+      ...validBase,
+      MEDIA_STORAGE_DRIVER: 's3',
+      MEDIA_PUBLIC_BASE_URL: 'https://cdn.vocabstudy.vn',
+      S3_BUCKET: 'vocabstudy-media',
+      S3_ACCESS_KEY_ID: 'key-id',
+      S3_SECRET_ACCESS_KEY: 'secret-key',
+    });
+    expect(validS3.S3_BUCKET).toBe('vocabstudy-media');
+  });
 });

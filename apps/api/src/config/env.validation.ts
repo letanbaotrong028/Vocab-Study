@@ -19,6 +19,11 @@ export enum NodeEnvironment {
   Test = 'test',
 }
 
+export enum MediaStorageDriver {
+  Local = 'local',
+  S3 = 's3',
+}
+
 function toOptionalNumber(fallback: number) {
   return ({ value }: { value: unknown }) =>
     value !== undefined && value !== '' ? Number(value) : fallback;
@@ -148,6 +153,62 @@ export class EnvironmentVariables {
   @IsString()
   @IsNotEmpty({ message: 'SMTP_FROM is required in production' })
   SMTP_FROM?: string;
+
+  @IsEnum(MediaStorageDriver)
+  @IsOptional()
+  MEDIA_STORAGE_DRIVER?: MediaStorageDriver;
+
+  @IsString()
+  @IsOptional()
+  MEDIA_PUBLIC_BASE_URL: string = 'https://media.vocabstudy.local';
+
+  @IsString()
+  @IsOptional()
+  MEDIA_PUBLIC_API_BASE_URL: string = 'http://localhost:3001';
+
+  @IsString()
+  @IsOptional()
+  MEDIA_ALLOWED_HOSTS: string = 'lh3.googleusercontent.com';
+
+  @IsString()
+  @IsOptional()
+  MEDIA_LOCAL_DIR: string = '.local-media';
+
+  @Transform(toOptionalNumber(300))
+  @IsInt()
+  @Min(60)
+  @Max(900)
+  @IsOptional()
+  MEDIA_PRESIGN_TTL_SECONDS: number = 300;
+
+  @IsString()
+  @IsOptional()
+  S3_ENDPOINT?: string;
+
+  @IsString()
+  @IsOptional()
+  S3_REGION: string = 'auto';
+
+  @IsString()
+  @IsOptional()
+  S3_BUCKET?: string;
+
+  @IsString()
+  @IsOptional()
+  S3_ACCESS_KEY_ID?: string;
+
+  @IsString()
+  @IsOptional()
+  S3_SECRET_ACCESS_KEY?: string;
+
+  @Transform(({ value }) => {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') return value.toLowerCase() === 'true';
+    return false;
+  })
+  @IsBoolean()
+  @IsOptional()
+  S3_FORCE_PATH_STYLE: boolean = false;
 }
 
 export function validateEnvironment(config: Record<string, unknown>): EnvironmentVariables {
@@ -170,6 +231,25 @@ export function validateEnvironment(config: Record<string, unknown>): Environmen
     throw new Error(
       'Invalid environment configuration: OTP_MAX_SENDS_PER_DAY must be >= OTP_MAX_SENDS_PER_HOUR',
     );
+  }
+
+  const trimmedMediaBase = validatedConfig.MEDIA_PUBLIC_BASE_URL?.trim();
+  if (trimmedMediaBase && !trimmedMediaBase.startsWith('https://')) {
+    throw new Error(
+      'Invalid environment configuration: MEDIA_PUBLIC_BASE_URL must start with https://',
+    );
+  }
+
+  if (validatedConfig.MEDIA_STORAGE_DRIVER === MediaStorageDriver.S3) {
+    if (
+      !validatedConfig.S3_BUCKET?.trim() ||
+      !validatedConfig.S3_ACCESS_KEY_ID?.trim() ||
+      !validatedConfig.S3_SECRET_ACCESS_KEY?.trim()
+    ) {
+      throw new Error(
+        'Invalid environment configuration: S3_BUCKET, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY are required when MEDIA_STORAGE_DRIVER=s3',
+      );
+    }
   }
 
   return validatedConfig;
