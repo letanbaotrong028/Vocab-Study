@@ -6,6 +6,7 @@ import type { PrismaService } from '../../prisma/prisma.service';
 import type { AuthenticatedRequest } from '../interfaces/auth-user.interface';
 import { CsrfOriginGuard } from './csrf-origin.guard';
 import { JwtAuthGuard } from './jwt-auth.guard';
+import { OptionalJwtAuthGuard } from './optional-jwt-auth.guard';
 import { RolesGuard } from './roles.guard';
 
 function createHttpContext(request: Partial<AuthenticatedRequest>): ExecutionContext {
@@ -234,6 +235,60 @@ describe('Auth Guards (Unit)', () => {
           }),
         ),
       ).toThrow(ForbiddenException);
+    });
+  });
+
+  describe('OptionalJwtAuthGuard', () => {
+    it('allows guest without Authorization header, attaches user when valid, and throws 401 on invalid token', async () => {
+      const jwtService = { verifyAsync: jest.fn() } as unknown as jest.Mocked<JwtService>;
+      const configService = {
+        getOrThrow: jest.fn().mockReturnValue('test-secret-at-least-32-chars-long'),
+      } as unknown as jest.Mocked<ConfigService>;
+      const prisma = { authSession: { findUnique: jest.fn() } };
+      const guard = new OptionalJwtAuthGuard(
+        jwtService,
+        configService,
+        prisma as unknown as PrismaService,
+      );
+
+      // Guest (no Authorization header) -> allowed, req.user stays undefined
+      const guestReq: Partial<AuthenticatedRequest> = { headers: {} };
+      await expect(guard.canActivate(createHttpContext(guestReq))).resolves.toBe(true);
+      expect(guestReq.user).toBeUndefined();
+
+      // Invalid Bearer token -> 401
+      jwtService.verifyAsync.mockRejectedValueOnce(new Error('invalid'));
+      await expect(
+        guard.canActivate(createHttpContext({ headers: { authorization: 'Bearer bad' } })),
+      ).rejects.toThrow(UnauthorizedException);
+
+      // Valid Bearer token with active session -> attaches req.user
+      jwtService.verifyAsync.mockResolvedValueOnce({
+        sub: 'u1',
+        email: 'learner@test.com',
+        role: 'USER',
+        sid: 's1',
+      });
+      prisma.authSession.findUnique.mockResolvedValueOnce({
+        id: 's1',
+        userId: 'u1',
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        user: {
+          id: 'u1',
+          email: 'learner@test.com',
+          displayName: 'Learner',
+          avatarUrl: null,
+          role: 'USER',
+          status: 'ACTIVE',
+        },
+      });
+
+      const authedReq: Partial<AuthenticatedRequest> = {
+        headers: { authorization: 'Bearer good-jwt' },
+      };
+      await expect(guard.canActivate(createHttpContext(authedReq))).resolves.toBe(true);
+      expect(authedReq.user?.id).toBe('u1');
     });
   });
 });
