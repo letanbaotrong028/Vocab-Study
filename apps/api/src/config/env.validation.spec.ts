@@ -102,5 +102,12 @@ describe('validateEnvironment (Unit)', () => {
       S3_SECRET_ACCESS_KEY: 'secret-key',
     });
     expect(validS3.S3_BUCKET).toBe('vocabstudy-media');
+
+    // Empty string (as injected by Docker Compose defaults) must be treated as omitted/auto-detect
+    const emptyDriver = validateEnvironment({
+      ...validBase,
+      MEDIA_STORAGE_DRIVER: '',
+    });
+    expect(emptyDriver.MEDIA_STORAGE_DRIVER).toBeUndefined();
   });
 });

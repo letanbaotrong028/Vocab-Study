@@ -154,6 +154,9 @@ export class EnvironmentVariables {
   @IsNotEmpty({ message: 'SMTP_FROM is required in production' })
   SMTP_FROM?: string;
 
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' && value.trim() === '' ? undefined : value,
+  )
   @IsEnum(MediaStorageDriver)
   @IsOptional()
   MEDIA_STORAGE_DRIVER?: MediaStorageDriver;
