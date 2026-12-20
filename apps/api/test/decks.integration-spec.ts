@@ -1044,4 +1044,169 @@ describe('Decks & Folders Module Integration (Real PostgreSQL)', () => {
 
     await request(app.getHttpServer()).get(`/api/v1/decks/${pubNewestId}`).expect(404);
   });
+
+  it('7. Moderation cannot be bypassed via Republish (HIDDEN) or DELETE + Publish (REMOVED), and moderated bookmark titles are masked', async () => {
+    const owner = await createVerifiedUser('mod-owner');
+    const reader = await createVerifiedUser('mod-reader');
+    const word = await createGlobalSense('mod-guard', 'từ kiểm thử kiểm duyệt');
+
+    // Case A: Admin sets snapshot to HIDDEN -> Republish MUST fail (403) and NOT create an ACTIVE snapshot
+    const hiddenSource = await request(app.getHttpServer())
+      .post('/api/v1/decks')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ title: 'Violating Hidden Title' })
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${hiddenSource.body.id}/items`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ senseIds: [word.senseId] })
+      .expect(200);
+    const hiddenPub = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${hiddenSource.body.id}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(201);
+    const hiddenSnapshotId = hiddenPub.body.publicDeckId as string;
+
+    // Reader bookmarks before moderation so we can verify bookmark title masking afterwards
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${hiddenSnapshotId}/bookmark`)
+      .set('Authorization', `Bearer ${reader.accessToken}`)
+      .expect(200);
+
+    await prisma.deck.update({
+      where: { id: hiddenSnapshotId },
+      data: { moderationStatus: 'HIDDEN' },
+    });
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${hiddenSource.body.id}/republish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `mod-repub-${randomUUID().slice(0, 8)}`)
+      .expect(403);
+
+    const activeAfterHiddenRepub = await prisma.deck.count({
+      where: {
+        originalDeckId: hiddenSource.body.id,
+        isPublicationSnapshot: true,
+        visibility: 'PUBLIC',
+        moderationStatus: 'ACTIVE',
+        archivedAt: null,
+      },
+    });
+    expect(activeAfterHiddenRepub).toBe(0);
+
+    // Direct SQL workflow call is also blocked by PostgreSQL defense-in-depth
+    await expect(
+      prisma.$queryRaw`
+        SELECT vocabstudy_republish_deck_copy(
+          ${hiddenSource.body.id}::uuid,
+          ${owner.id}::uuid,
+          ${`sql-repub-${randomUUID().slice(0, 8)}`}::text
+        )
+      `,
+    ).rejects.toThrow();
+
+    // Case B: Admin sets snapshot to REMOVED -> owner archives via DELETE -> Publish MUST still fail (403)
+    const removedSource = await request(app.getHttpServer())
+      .post('/api/v1/decks')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ title: 'Violating Removed Title' })
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${removedSource.body.id}/items`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ senseIds: [word.senseId] })
+      .expect(200);
+    const removedPub = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${removedSource.body.id}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(201);
+    const removedSnapshotId = removedPub.body.publicDeckId as string;
+
+    await prisma.deck.update({
+      where: { id: removedSnapshotId },
+      data: { moderationStatus: 'REMOVED' },
+    });
+
+    // Owner archives the REMOVED snapshot
+    await request(app.getHttpServer())
+      .delete(`/api/v1/decks/${removedSnapshotId}`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(204);
+
+    // Trying to publish again from PRIVATE source MUST still be blocked (403)
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${removedSource.body.id}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(403);
+
+    const activeAfterRemovedRepublish = await prisma.deck.count({
+      where: {
+        originalDeckId: removedSource.body.id,
+        isPublicationSnapshot: true,
+        visibility: 'PUBLIC',
+        moderationStatus: 'ACTIVE',
+        archivedAt: null,
+      },
+    });
+    expect(activeAfterRemovedRepublish).toBe(0);
+
+    // Direct SQL workflow call is also blocked even though REMOVED snapshot is archived
+    await expect(
+      prisma.$queryRaw`
+        SELECT vocabstudy_publish_deck_copy(
+          ${removedSource.body.id}::uuid,
+          ${owner.id}::uuid
+        )
+      `,
+    ).rejects.toThrow();
+
+    // Case C (P2): Bookmark list masks title of moderated snapshot while keeping title of normal DEPRECATED snapshot
+    const normalSource = await request(app.getHttpServer())
+      .post('/api/v1/decks')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ title: 'Normal Deprecated Deck Title' })
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${normalSource.body.id}/items`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ senseIds: [word.senseId] })
+      .expect(200);
+    const normalPubV1 = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${normalSource.body.id}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${normalPubV1.body.publicDeckId}/bookmark`)
+      .set('Authorization', `Bearer ${reader.accessToken}`)
+      .expect(200);
+    const normalPubV2 = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${normalSource.body.id}/republish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `normal-repub-${randomUUID().slice(0, 8)}`)
+      .expect(201);
+
+    const bookmarks = await request(app.getHttpServer())
+      .get('/api/v1/decks/bookmarks')
+      .set('Authorization', `Bearer ${reader.accessToken}`)
+      .expect(200);
+
+    const moderatedBookmark = bookmarks.body.items.find(
+      (b: { deckId: string }) => b.deckId === hiddenSnapshotId,
+    );
+    expect(moderatedBookmark).toBeDefined();
+    expect(moderatedBookmark.isDeprecated).toBe(true);
+    expect(moderatedBookmark.latestPublicDeckId).toBeNull();
+    expect(moderatedBookmark.title).toBe('Bộ từ không còn khả dụng');
+    expect(moderatedBookmark.description).toBeNull();
+    expect(moderatedBookmark.coverUrl).toBeNull();
+
+    const normalDeprecatedBookmark = bookmarks.body.items.find(
+      (b: { deckId: string }) => b.deckId === normalPubV1.body.publicDeckId,
+    );
+    expect(normalDeprecatedBookmark).toBeDefined();
+    expect(normalDeprecatedBookmark.isDeprecated).toBe(true);
+    expect(normalDeprecatedBookmark.latestPublicDeckId).toBe(normalPubV2.body.publicDeckId);
+    expect(normalDeprecatedBookmark.title).toBe('Normal Deprecated Deck Title');
+  });
 });

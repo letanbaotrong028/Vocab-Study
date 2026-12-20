@@ -52,6 +52,7 @@ import type {
 const MAX_PUBLISH_ITEMS = 2000;
 const DECK_TITLE_MAX_LENGTH = 160;
 const CLONE_TITLE_SUFFIX = ' (Bản sao)';
+const MODERATED_DECK_PLACEHOLDER_TITLE = 'Bộ từ không còn khả dụng';
 
 const ACTIVE_PUBLIC_DECK_WHERE: Prisma.DeckWhereInput = {
   visibility: 'PUBLIC',
@@ -344,9 +345,12 @@ export class DecksService {
           ? (latestByOriginMap.get(deck.originalDeckId) ?? null)
           : null;
 
+      const isModerated = deck.moderationStatus !== 'ACTIVE';
+      const displayTitle = isModerated ? MODERATED_DECK_PLACEHOLDER_TITLE : deck.title;
+
       return {
         deckId: deck.id,
-        title: deck.title,
+        title: displayTitle,
         description: isActivePublic ? deck.description : null,
         coverUrl: isActivePublic ? deck.coverUrl : null,
         kind: deck.kind,
@@ -1083,11 +1087,12 @@ export class DecksService {
         );
       }
 
+      const orderedIdsJson = JSON.stringify(dto.orderedItemIds);
       await tx.$executeRaw`
         UPDATE deck_items AS di
         SET position = ord.pos::integer
-        FROM unnest(${dto.orderedItemIds}::uuid[]) WITH ORDINALITY AS ord(item_id, pos)
-        WHERE di.id = ord.item_id
+        FROM jsonb_array_elements_text(${orderedIdsJson}::jsonb) WITH ORDINALITY AS ord(item_id, pos)
+        WHERE di.id = ord.item_id::uuid
           AND di.deck_id = ${deckId}::uuid
       `;
 
@@ -1128,14 +1133,8 @@ export class DecksService {
               visibility: 'PUBLIC',
               archivedAt: null,
             },
-            select: { id: true, moderationStatus: true, publishedAt: true },
+            select: { id: true, publishedAt: true },
           });
-
-          if (existingSnapshot && existingSnapshot.moderationStatus !== 'ACTIVE') {
-            throw new ForbiddenException(
-              'Bản xuất bản hiện tại của bộ từ đang bị tạm ẩn hoặc gỡ bởi quản trị viên',
-            );
-          }
 
           if (!existingSnapshot) {
             await this.assertDeckItemsValidForPublication(tx, deckId);
@@ -1189,22 +1188,6 @@ export class DecksService {
         work: async (tx) => {
           await this.lockAndAssertPublishablePrivateSourceDeck(tx, userId, deckId);
 
-          // Prevent bypassing admin REMOVED moderation via republish.
-          const removedSnapshot = await tx.deck.findFirst({
-            where: {
-              originalDeckId: deckId,
-              isPublicationSnapshot: true,
-              archivedAt: null,
-              moderationStatus: 'REMOVED',
-            },
-            select: { id: true },
-          });
-          if (removedSnapshot) {
-            throw new ForbiddenException(
-              'Bản xuất bản của bộ từ này đã bị quản trị viên gỡ bỏ do vi phạm và không thể xuất bản lại',
-            );
-          }
-
           // Fallback check if idempotency_records expired after 24h while decks.publication_request_key still exists.
           const existingByRequestKey = await tx.deck.findFirst({
             where: {
@@ -1223,7 +1206,7 @@ export class DecksService {
             SELECT vocabstudy_republish_deck_copy(
               ${deckId}::uuid,
               ${userId}::uuid,
-              ${idempotencyKey}
+              ${idempotencyKey}::text
             ) AS public_deck_id
           `;
           const publicDeckId = rows[0]?.public_deck_id;
@@ -1548,6 +1531,22 @@ export class DecksService {
     if (!deck || deck.moderationStatus !== 'ACTIVE') {
       throw new ForbiddenException('Bộ từ này hiện không đủ điều kiện xuất bản');
     }
+
+    // Check ALL publication snapshots in history (active or archived) so neither
+    // Republish (on HIDDEN) nor DELETE snapshot + Publish (on REMOVED/HIDDEN) can bypass moderation.
+    const moderatedSnapshot = await tx.deck.findFirst({
+      where: {
+        originalDeckId: deckId,
+        isPublicationSnapshot: true,
+        moderationStatus: { not: 'ACTIVE' },
+      },
+      select: { id: true },
+    });
+    if (moderatedSnapshot) {
+      throw new ForbiddenException(
+        'Bộ từ này có bản xuất bản đã bị quản trị viên tạm ẩn hoặc gỡ bỏ; chỉ quản trị viên mới có quyền gỡ chặn kiểm duyệt',
+      );
+    }
   }
 
   private async assertDeckItemsValidForPublication(
@@ -1622,6 +1621,7 @@ export class DecksService {
       throw new NotFoundException('Không tìm thấy nghĩa từ vựng hợp lệ để nhập');
     }
     if (
+      pgText.includes('Deck publication has been moderated') ||
       pgText.includes('Cannot publish a public copy of this deck') ||
       pgText.includes('Cannot republish this deck') ||
       pgText.includes('Destination deck unavailable or actor is not its owner')

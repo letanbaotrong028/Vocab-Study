@@ -754,6 +754,15 @@ BEGIN
     RAISE EXCEPTION 'Cannot publish a public copy of this deck';
   END IF;
 
+  IF EXISTS (
+    SELECT 1 FROM decks d
+    WHERE d.original_deck_id = p_source_deck_id
+      AND d.is_publication_snapshot = true
+      AND d.moderation_status <> 'ACTIVE'
+  ) THEN
+    RAISE EXCEPTION 'Deck publication has been moderated and cannot be published again';
+  END IF;
+
   -- Prevent double-click and concurrent publication of the same source.
   SELECT id INTO v_public_deck_id FROM decks
     WHERE original_deck_id = p_source_deck_id
@@ -823,6 +832,15 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = p_actor_user_id
                        AND u.status = 'ACTIVE') THEN
     RAISE EXCEPTION 'Cannot republish this deck';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM decks d
+    WHERE d.original_deck_id = p_source_deck_id
+      AND d.is_publication_snapshot = true
+      AND d.moderation_status <> 'ACTIVE'
+  ) THEN
+    RAISE EXCEPTION 'Deck publication has been moderated and cannot be published again';
   END IF;
 
   SELECT id INTO v_result FROM decks
