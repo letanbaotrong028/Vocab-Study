@@ -9,6 +9,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { MediaPurpose } from '../../../generated/prisma/enums';
 import type { AuthUser } from '../../common/interfaces/auth-user.interface';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { ConfirmMediaDto } from './dto/confirm-media.dto';
@@ -378,24 +379,45 @@ export class MediaService {
    * 2. An HTTPS URL belonging to `MEDIA_ALLOWED_HOSTS` (e.g., Google avatar host) without SVG path.
    */
   async validateAvatarUrlForUser(userId: string, rawUrl: string): Promise<string> {
+    return this.validateMediaUrlForPurpose(userId, 'AVATAR', rawUrl);
+  }
+
+  /**
+   * Validates that a media URL supplied for a given purpose (`AVATAR`, `DECK_COVER`, `ROADMAP_COVER`):
+   * - Uses safe HTTPS (or local dev upload endpoint when enabled), rejects credentials and `.svg`
+   * - Matches a `CONFIRMED` `MediaAsset` of the exact `purpose` owned by `userId`
+   * - For `AVATAR` only, also allows external HTTPS hosts listed in `MEDIA_ALLOWED_HOSTS` (e.g. Google OAuth)
+   */
+  async validateMediaUrlForPurpose(
+    userId: string,
+    purpose: MediaPurpose,
+    rawUrl: string,
+  ): Promise<string> {
+    const label =
+      purpose === 'AVATAR'
+        ? 'ảnh đại diện'
+        : purpose === 'DECK_COVER'
+          ? 'ảnh bìa bộ từ'
+          : 'ảnh bìa lộ trình';
+
     const trimmed = rawUrl.trim();
     if (!trimmed || trimmed.length > 2048) {
-      throw new BadRequestException('URL ảnh đại diện không hợp lệ');
+      throw new BadRequestException(`URL ${label} không hợp lệ`);
     }
 
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
     } catch {
-      throw new BadRequestException('URL ảnh đại diện không đúng định dạng URL');
+      throw new BadRequestException(`URL ${label} không đúng định dạng URL`);
     }
 
     if (parsed.username || parsed.password) {
-      throw new BadRequestException('URL ảnh đại diện không hợp lệ');
+      throw new BadRequestException(`URL ${label} không hợp lệ`);
     }
 
     if (parsed.pathname.toLowerCase().endsWith('.svg')) {
-      throw new UnprocessableEntityException('Không cho phép sử dụng tệp SVG làm ảnh đại diện');
+      throw new UnprocessableEntityException(`Không cho phép sử dụng tệp SVG làm ${label}`);
     }
 
     const isHttps = parsed.protocol === 'https:';
@@ -405,13 +427,13 @@ export class MediaService {
       (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
 
     if (!isHttps && !isLocalDevHttp) {
-      throw new BadRequestException('URL ảnh đại diện bắt buộc dùng giao thức HTTPS an toàn');
+      throw new BadRequestException(`URL ${label} bắt buộc dùng giao thức HTTPS an toàn`);
     }
 
     const ownedAsset = await this.prisma.mediaAsset.findFirst({
       where: {
         ownerUserId: userId,
-        purpose: 'AVATAR',
+        purpose,
         status: 'CONFIRMED',
         publicUrl: trimmed,
       },
@@ -421,12 +443,18 @@ export class MediaService {
       return trimmed;
     }
 
-    if (isHttps && this.allowedExternalHosts.has(parsed.hostname.toLowerCase())) {
+    if (
+      purpose === 'AVATAR' &&
+      isHttps &&
+      this.allowedExternalHosts.has(parsed.hostname.toLowerCase())
+    ) {
       return trimmed;
     }
 
     throw new UnprocessableEntityException(
-      'URL ảnh đại diện phải được xác nhận qua POST /media/confirm hoặc thuộc danh sách host HTTPS được phép',
+      purpose === 'AVATAR'
+        ? 'URL ảnh đại diện phải được xác nhận qua POST /media/confirm hoặc thuộc danh sách host HTTPS được phép'
+        : `URL ${label} phải là tệp media do bạn tải lên và đã được xác nhận qua POST /media/confirm`,
     );
   }
 
