@@ -827,20 +827,18 @@ export class DecksService {
         },
       });
 
-      const [items, activePublicSnapshot] = await Promise.all([
-        tx.deckItem.findMany({
-          where: { deckId, ...ACTIVE_DECK_ITEM_WHERE },
-          select: { senseId: true },
-        }),
-        tx.deck.findFirst({
-          where: {
-            originalDeckId: deckId,
-            isPublicationSnapshot: true,
-            ...ACTIVE_PUBLIC_DECK_WHERE,
-          },
-          select: { id: true },
-        }),
-      ]);
+      const items = await tx.deckItem.findMany({
+        where: { deckId, ...ACTIVE_DECK_ITEM_WHERE },
+        select: { senseId: true },
+      });
+      const activePublicSnapshot = await tx.deck.findFirst({
+        where: {
+          originalDeckId: deckId,
+          isPublicationSnapshot: true,
+          ...ACTIVE_PUBLIC_DECK_WHERE,
+        },
+        select: { id: true },
+      });
 
       const senseIds = items.map((item) => item.senseId);
       const progressRows =
@@ -1290,6 +1288,14 @@ export class DecksService {
             throw new NotFoundException('Không tìm thấy bộ từ để sao chép');
           }
 
+          await tx.$executeRaw`SELECT id FROM decks WHERE id = ${sourceDeck.id}::uuid FOR SHARE`;
+
+          if (await this.isDeckLineageModerated(tx, sourceDeck.id, userId)) {
+            throw new ForbiddenException(
+              'Không thể sao chép bộ từ có nguồn gốc đang bị quản trị viên tạm ẩn hoặc gỡ bỏ',
+            );
+          }
+
           if (normalizedFolderId !== null) {
             const folder = await tx.deckFolder.findFirst({
               where: { id: normalizedFolderId, ownerUserId: userId },
@@ -1517,6 +1523,20 @@ export class DecksService {
     }
   }
 
+  private async isDeckLineageModerated(
+    tx: Prisma.TransactionClient,
+    deckId: string,
+    actorUserId: string,
+  ): Promise<boolean> {
+    const rows = await tx.$queryRaw<Array<{ is_moderated: boolean }>>`
+      SELECT vocabstudy_deck_lineage_is_moderated(
+        ${deckId}::uuid,
+        ${actorUserId}::uuid
+      ) AS is_moderated
+    `;
+    return Boolean(rows[0]?.is_moderated);
+  }
+
   private async lockAndAssertPublishablePrivateSourceDeck(
     tx: Prisma.TransactionClient,
     userId: string,
@@ -1532,19 +1552,11 @@ export class DecksService {
       throw new ForbiddenException('Bộ từ này hiện không đủ điều kiện xuất bản');
     }
 
-    // Check ALL publication snapshots in history (active or archived) so neither
-    // Republish (on HIDDEN) nor DELETE snapshot + Publish (on REMOVED/HIDDEN) can bypass moderation.
-    const moderatedSnapshot = await tx.deck.findFirst({
-      where: {
-        originalDeckId: deckId,
-        isPublicationSnapshot: true,
-        moderationStatus: { not: 'ACTIVE' },
-      },
-      select: { id: true },
-    });
-    if (moderatedSnapshot) {
+    // Walk full original_deck_id ancestor lineage + same-owner historical snapshots (active or archived)
+    // so neither Republish, DELETE + Publish, nor Clone (before or after moderation) + Publish can bypass moderation.
+    if (await this.isDeckLineageModerated(tx, deckId, userId)) {
       throw new ForbiddenException(
-        'Bộ từ này có bản xuất bản đã bị quản trị viên tạm ẩn hoặc gỡ bỏ; chỉ quản trị viên mới có quyền gỡ chặn kiểm duyệt',
+        'Bộ từ hoặc nguồn gốc của bộ từ này đã bị quản trị viên tạm ẩn hoặc gỡ bỏ; chỉ quản trị viên mới có quyền gỡ chặn kiểm duyệt',
       );
     }
   }
@@ -1553,18 +1565,16 @@ export class DecksService {
     tx: Prisma.TransactionClient,
     deckId: string,
   ): Promise<void> {
-    const [totalItems, archivedItems] = await Promise.all([
-      tx.deckItem.count({ where: { deckId } }),
-      tx.deckItem.count({
-        where: {
-          deckId,
-          OR: [
-            { sense: { archivedAt: { not: null } } },
-            { sense: { entry: { archivedAt: { not: null } } } },
-          ],
-        },
-      }),
-    ]);
+    const totalItems = await tx.deckItem.count({ where: { deckId } });
+    const archivedItems = await tx.deckItem.count({
+      where: {
+        deckId,
+        OR: [
+          { sense: { archivedAt: { not: null } } },
+          { sense: { entry: { archivedAt: { not: null } } } },
+        ],
+      },
+    });
 
     if (totalItems === 0) {
       throw new UnprocessableEntityException(

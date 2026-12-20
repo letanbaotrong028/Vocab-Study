@@ -234,7 +234,7 @@ describe('Decks & Folders Module Integration (Real PostgreSQL)', () => {
 
     return {
       entryId: res.body.entry.id as string,
-      senseId: res.body.sense.id as string,
+      senseId: res.body.createdSense.id as string,
     };
   }
 
@@ -1208,5 +1208,136 @@ describe('Decks & Folders Module Integration (Real PostgreSQL)', () => {
     expect(normalDeprecatedBookmark.isDeprecated).toBe(true);
     expect(normalDeprecatedBookmark.latestPublicDeckId).toBe(normalPubV2.body.publicDeckId);
     expect(normalDeprecatedBookmark.title).toBe('Normal Deprecated Deck Title');
+  });
+
+  it('8. Clone-lineage moderation bypass blocked (HTTP + SQL) and vocabstudy_add_sense_to_user_deck rejects PUBLIC snapshots', async () => {
+    const owner = await createVerifiedUser('lineage-owner');
+    const innocentUser = await createVerifiedUser('lineage-innocent');
+    const g1 = await createGlobalSense('lineage-word-1', 'từ nguồn gốc 1');
+    const g2 = await createGlobalSense('lineage-word-2', 'từ nguồn gốc 2');
+
+    // Scenario A: Owner creates PRIVATE A -> publishes PUBLIC B -> Admin hides B -> POST /decks/A/clone MUST fail (403)
+    const deckA = await request(app.getHttpServer())
+      .post('/api/v1/decks')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ title: 'Source A' })
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckA.body.id}/items`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ senseIds: [g1.senseId] })
+      .expect(200);
+    const pubB = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckA.body.id}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(201);
+
+    // P2 regression: direct SQL vocabstudy_add_sense_to_user_deck() MUST reject adding GLOBAL sense to an active PUBLIC snapshot
+    await expect(
+      prisma.$queryRaw`
+        SELECT vocabstudy_add_sense_to_user_deck(
+          ${pubB.body.publicDeckId}::uuid,
+          ${g2.senseId}::uuid,
+          ${owner.id}::uuid,
+          99::integer
+        )
+      `,
+    ).rejects.toThrow();
+    const publicSnapshotItemCount = await prisma.deckItem.count({
+      where: { deckId: pubB.body.publicDeckId },
+    });
+    expect(publicSnapshotItemCount).toBe(1);
+
+    // Scenario B: Owner pre-clones PRIVATE A -> PRIVATE C BEFORE Admin hides B
+    const preCloneC = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckA.body.id}/clone`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `pre-clone-c-${randomUUID().slice(0, 8)}`)
+      .send({ title: 'Pre-cloned C' })
+      .expect(201);
+    const deckCId = preCloneC.body.clonedDeckId as string;
+
+    // Also test innocent user cloning clean v1 BEFORE owner republishes v2 and v2 gets moderated
+    const innocentDeckRes = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${pubB.body.publicDeckId}/clone`)
+      .set('Authorization', `Bearer ${innocentUser.accessToken}`)
+      .set('Idempotency-Key', `innocent-clone-${randomUUID().slice(0, 8)}`)
+      .send({ title: 'Innocent Copy From Clean v1' })
+      .expect(201);
+    const innocentDeckId = innocentDeckRes.body.clonedDeckId as string;
+
+    // Owner republishes v2 (archiving clean v1 B), then Admin hides v2 (NOT v1)
+    const pubV2 = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckA.body.id}/republish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `lineage-repub-v2-${randomUUID().slice(0, 8)}`)
+      .expect(201);
+
+    await prisma.deck.update({
+      where: { id: pubV2.body.publicDeckId },
+      data: { moderationStatus: 'HIDDEN' },
+    });
+
+    // 1) Cloning moderated source A directly -> 403
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckA.body.id}/clone`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `blocked-clone-a-${randomUUID().slice(0, 8)}`)
+      .send({ title: 'Laundered Clone' })
+      .expect(403);
+
+    // 2) Cloning pre-cloned C (descendant of A) -> 403
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckCId}/clone`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `blocked-clone-c-${randomUUID().slice(0, 8)}`)
+      .send({ title: 'Second Hop Clone' })
+      .expect(403);
+
+    // 3) Publishing or Republishing pre-cloned C -> 403 (HTTP) AND rejected in direct SQL
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckCId}/publish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/decks/${deckCId}/republish`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .set('Idempotency-Key', `blocked-repub-c-${randomUUID().slice(0, 8)}`)
+      .expect(403);
+
+    await expect(
+      prisma.$queryRaw`
+        SELECT vocabstudy_publish_deck_copy(${deckCId}::uuid, ${owner.id}::uuid)
+      `,
+    ).rejects.toThrow();
+
+    await expect(
+      prisma.$queryRaw`
+        SELECT vocabstudy_republish_deck_copy(
+          ${deckCId}::uuid,
+          ${owner.id}::uuid,
+          ${`sql-blocked-c-${randomUUID().slice(0, 8)}`}::text
+        )
+      `,
+    ).rejects.toThrow();
+
+    const activeFromC = await prisma.deck.count({
+      where: {
+        originalDeckId: deckCId,
+        isPublicationSnapshot: true,
+        visibility: 'PUBLIC',
+        moderationStatus: 'ACTIVE',
+        archivedAt: null,
+      },
+    });
+    expect(activeFromC).toBe(0);
+
+    // 4) Innocent different user who cloned clean v1 BEFORE v2 existed is NOT falsely blocked from publishing
+    const innocentPublish = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${innocentDeckId}/publish`)
+      .set('Authorization', `Bearer ${innocentUser.accessToken}`)
+      .expect(201);
+    expect(innocentPublish.body.publicDeckId).toBeDefined();
   });
 });

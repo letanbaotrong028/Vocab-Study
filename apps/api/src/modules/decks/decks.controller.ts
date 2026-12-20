@@ -350,6 +350,9 @@ export class DecksController {
   })
   @ApiBadRequestResponse({ description: 'Thiếu/sai Idempotency-Key hoặc body không hợp lệ' })
   @ApiConflictResponse({ description: 'Tái sử dụng Idempotency-Key với payload khác (409)' })
+  @ApiForbiddenResponse({
+    description: 'Bộ từ nguồn hoặc nguồn gốc của nó đang bị quản trị viên tạm ẩn/gỡ bỏ',
+  })
   @ApiNotFoundResponse({ description: 'Không tìm thấy bộ từ nguồn hoặc thư mục đích' })
   async cloneDeck(
     @CurrentUser('id') userId: string,

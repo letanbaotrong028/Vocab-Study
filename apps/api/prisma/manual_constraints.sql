@@ -692,6 +692,36 @@ BEGIN
   RETURN v_target_sense;
 END; $$;
 
+-- Check whether a deck, any ancestor in its clone/publication lineage, or any
+-- publication snapshot of a same-owner ancestor has been moderated (HIDDEN/REMOVED).
+CREATE OR REPLACE FUNCTION vocabstudy_deck_lineage_is_moderated(
+  p_deck_id uuid,
+  p_actor_user_id uuid
+) RETURNS boolean LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE lineage AS (
+    SELECT d.id, d.original_deck_id, d.owner_user_id, d.moderation_status,
+           1 AS depth, ARRAY[d.id] AS visited
+    FROM decks d
+    WHERE d.id = p_deck_id
+    UNION ALL
+    SELECT parent.id, parent.original_deck_id, parent.owner_user_id, parent.moderation_status,
+           l.depth + 1, l.visited || parent.id
+    FROM decks parent
+    JOIN lineage l ON parent.id = l.original_deck_id
+    WHERE NOT parent.id = ANY(l.visited) AND l.depth < 64
+  )
+  SELECT EXISTS (
+    SELECT 1 FROM lineage l WHERE l.moderation_status <> 'ACTIVE'
+  ) OR EXISTS (
+    SELECT 1
+    FROM lineage l
+    JOIN decks snap ON snap.original_deck_id = l.id
+    WHERE l.owner_user_id = p_actor_user_id
+      AND snap.is_publication_snapshot = true
+      AND snap.moderation_status <> 'ACTIVE'
+  );
+$$;
+
 -- Use this for Add-to-my-deck, whether the source comes from a public deck
 -- or a public vocabulary detail page. It copies foreign user-owned content.
 CREATE OR REPLACE FUNCTION vocabstudy_add_sense_to_user_deck(
@@ -702,7 +732,6 @@ CREATE OR REPLACE FUNCTION vocabstudy_add_sense_to_user_deck(
 ) RETURNS uuid LANGUAGE plpgsql AS $$
 DECLARE
   v_deck decks%ROWTYPE;
-  v_target_visibility "VocabularyVisibility";
   v_target_sense uuid;
   v_deck_item_id uuid;
 BEGIN
@@ -711,15 +740,14 @@ BEGIN
   END IF;
   SELECT * INTO v_deck FROM decks WHERE id = p_target_deck_id FOR UPDATE;
   IF NOT FOUND OR v_deck.owner_user_id <> p_actor_user_id OR
-     v_deck.kind <> 'USER' OR v_deck.archived_at IS NOT NULL OR
+     v_deck.kind <> 'USER' OR v_deck.visibility <> 'PRIVATE' OR
+     v_deck.is_publication_snapshot = true OR v_deck.archived_at IS NOT NULL OR
      v_deck.moderation_status <> 'ACTIVE' THEN
     RAISE EXCEPTION 'Destination deck unavailable or actor is not its owner';
   END IF;
 
-  v_target_visibility := CASE WHEN v_deck.visibility = 'PUBLIC'
-    THEN 'PUBLIC'::"VocabularyVisibility" ELSE 'PRIVATE'::"VocabularyVisibility" END;
   v_target_sense := vocabstudy_copy_sense_for_owner(
-    p_source_sense_id, p_actor_user_id, v_target_visibility);
+    p_source_sense_id, p_actor_user_id, 'PRIVATE'::"VocabularyVisibility");
 
   SELECT id INTO v_deck_item_id FROM deck_items
     WHERE deck_id = p_target_deck_id AND sense_id = v_target_sense;
@@ -754,12 +782,7 @@ BEGIN
     RAISE EXCEPTION 'Cannot publish a public copy of this deck';
   END IF;
 
-  IF EXISTS (
-    SELECT 1 FROM decks d
-    WHERE d.original_deck_id = p_source_deck_id
-      AND d.is_publication_snapshot = true
-      AND d.moderation_status <> 'ACTIVE'
-  ) THEN
+  IF vocabstudy_deck_lineage_is_moderated(p_source_deck_id, p_actor_user_id) THEN
     RAISE EXCEPTION 'Deck publication has been moderated and cannot be published again';
   END IF;
 
@@ -834,12 +857,7 @@ BEGIN
     RAISE EXCEPTION 'Cannot republish this deck';
   END IF;
 
-  IF EXISTS (
-    SELECT 1 FROM decks d
-    WHERE d.original_deck_id = p_source_deck_id
-      AND d.is_publication_snapshot = true
-      AND d.moderation_status <> 'ACTIVE'
-  ) THEN
+  IF vocabstudy_deck_lineage_is_moderated(p_source_deck_id, p_actor_user_id) THEN
     RAISE EXCEPTION 'Deck publication has been moderated and cannot be published again';
   END IF;
 
@@ -1029,6 +1047,7 @@ END; $$;
 
 -- DB migration owner must explicitly grant EXECUTE on these workflows only
 -- to the trusted application DB role, not to an untrusted/public SQL user.
+REVOKE ALL ON FUNCTION vocabstudy_deck_lineage_is_moderated(uuid,uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vocabstudy_copy_sense_for_owner(uuid,uuid,"VocabularyVisibility",boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vocabstudy_add_sense_to_user_deck(uuid,uuid,uuid,integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION vocabstudy_publish_deck_copy(uuid,uuid) FROM PUBLIC;
