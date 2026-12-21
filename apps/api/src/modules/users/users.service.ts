@@ -19,6 +19,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuthService } from '../auth/auth.service';
 import { GoogleOAuthService } from '../auth/google-oauth.service';
 import { MediaService } from '../media/media.service';
+import { buildReadableProgressSenseWhere } from '../srs/srs-visibility.util';
 import type { AnonymizeAccountDto } from './dto/anonymize-account.dto';
 import type { ChangePasswordDto } from './dto/change-password.dto';
 import type { UpdatePreferencesDto } from './dto/update-preferences.dto';
@@ -413,10 +414,7 @@ export class UsersService {
         where: {
           userId,
           dueAt: { lte: now },
-          sense: {
-            archivedAt: null,
-            entry: { archivedAt: null },
-          },
+          sense: buildReadableProgressSenseWhere(userId),
         },
       }),
       this.prisma.userWordProgress.count({
