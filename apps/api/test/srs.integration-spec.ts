@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { ConflictException, INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  ConflictException,
+  INestApplication,
+  UnprocessableEntityException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import cookieParser from 'cookie-parser';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import type { RecallRating } from '../generated/prisma/enums';
+import type { RecallRating, StudyMode, StudySource } from '../generated/prisma/enums';
 import { AppModule } from '../src/app.module';
 import { AllExceptionsFilter } from '../src/common/filters/http-exception.filter';
 import { AuthMailService, type SendOtpEmailParams } from '../src/modules/auth/auth-mail.service';
@@ -193,12 +198,17 @@ describe('SRS Module Integration (Real PostgreSQL)', () => {
     userId: string,
     senseId: string,
     recallRating: RecallRating,
+    options?: { source?: StudySource; mode?: StudyMode; deckTitleSnapshot?: string },
   ): Promise<string> {
+    const source = options?.source ?? 'DAILY_REVIEW';
+    const mode = options?.mode ?? 'FLASHCARD';
     const session = await prisma.studySession.create({
       data: {
         userId,
-        source: 'DAILY_REVIEW',
-        mode: 'FLASHCARD',
+        source,
+        mode,
+        deckTitleSnapshot:
+          source === 'DECK' ? (options?.deckTitleSnapshot ?? 'SRS Eligibility Deck') : null,
         status: 'IN_PROGRESS',
         startRequestKey: `srs-test-${randomUUID()}`,
         itemCount: 1,
@@ -339,6 +349,19 @@ describe('SRS Module Integration (Real PostgreSQL)', () => {
     expect(replay2.wasNewlyApplied).toBe(false);
     expect(replay1.progress.rowVersion).toBe(5);
     expect(replay1.progress.reviewCount).toBe(5);
+
+    // Replaying the same studyAnswerId with a DIFFERENT rating MUST fail with 409 ConflictException
+    await expect(
+      prisma.$transaction((tx) =>
+        srsService.applyReviewInTx({
+          tx,
+          userId: user.id,
+          senseId: word.senseId,
+          studyAnswerId: lastAnswerId,
+          rating: 'GOOD', // original recorded rating was AGAIN
+        }),
+      ),
+    ).rejects.toThrow(ConflictException);
 
     // Optimistic lock: stale expectedRowVersion MUST throw 409 ConflictException
     const nextAnswerId = await createStudyAnswerFixture(user.id, word.senseId, 'GOOD');
@@ -822,5 +845,81 @@ describe('SRS Module Integration (Real PostgreSQL)', () => {
       .set('Authorization', `Bearer ${learner.accessToken}`)
       .expect(200);
     expect(repubProgressRes.body.progress.state).toBe('REVIEW');
+  });
+
+  it('6. Session eligibility guard: DECK + QUIZ/LISTENING/TYPING/MATCHING cannot mutate UserWordProgress or create ReviewLog, while DECK + FLASHCARD and DAILY_REVIEW + QUIZ succeed', async () => {
+    const user = await createVerifiedUser('eligibility', true);
+    const blockedWord = await createGlobalWord('deckquizword', 'từ luyện tập thuần', true);
+    const deckFlashcardWord = await createGlobalWord('deckfcword', 'từ flashcard bộ từ', true);
+    const dailyQuizWord = await createGlobalWord('dailyquizword', 'từ ôn tập hằng ngày', true);
+
+    const practiceModes: StudyMode[] = ['QUIZ', 'LISTENING', 'TYPING', 'MATCHING'];
+    for (const mode of practiceModes) {
+      const answerId = await createStudyAnswerFixture(user.id, blockedWord.senseId, 'GOOD', {
+        source: 'DECK',
+        mode,
+      });
+
+      await expect(
+        prisma.$transaction((tx) =>
+          srsService.applyReviewInTx({
+            tx,
+            userId: user.id,
+            senseId: blockedWord.senseId,
+            studyAnswerId: answerId,
+            rating: 'GOOD',
+          }),
+        ),
+      ).rejects.toThrow(UnprocessableEntityException);
+    }
+
+    const [blockedProgress, blockedLogCount] = await Promise.all([
+      prisma.userWordProgress.findUnique({
+        where: { userId_senseId: { userId: user.id, senseId: blockedWord.senseId } },
+      }),
+      prisma.reviewLog.count({
+        where: { userId: user.id, senseId: blockedWord.senseId },
+      }),
+    ]);
+    expect(blockedProgress).toBeNull();
+    expect(blockedLogCount).toBe(0);
+
+    // DECK + FLASHCARD -> eligible
+    const deckFcAnswerId = await createStudyAnswerFixture(
+      user.id,
+      deckFlashcardWord.senseId,
+      'GOOD',
+      { source: 'DECK', mode: 'FLASHCARD' },
+    );
+    const deckFcResult = await prisma.$transaction((tx) =>
+      srsService.applyReviewInTx({
+        tx,
+        userId: user.id,
+        senseId: deckFlashcardWord.senseId,
+        studyAnswerId: deckFcAnswerId,
+        rating: 'GOOD',
+      }),
+    );
+    expect(deckFcResult.wasNewlyApplied).toBe(true);
+    expect(deckFcResult.progress.state).toBe('LEARNING');
+
+    // DAILY_REVIEW + QUIZ -> eligible
+    const dailyQuizAnswerId = await createStudyAnswerFixture(
+      user.id,
+      dailyQuizWord.senseId,
+      'GOOD',
+      { source: 'DAILY_REVIEW', mode: 'QUIZ' },
+    );
+    const dailyQuizResult = await prisma.$transaction((tx) =>
+      srsService.applyReviewInTx({
+        tx,
+        userId: user.id,
+        senseId: dailyQuizWord.senseId,
+        studyAnswerId: dailyQuizAnswerId,
+        rating: 'GOOD',
+      }),
+    );
+    expect(dailyQuizResult.wasNewlyApplied).toBe(true);
+    expect(dailyQuizResult.progress.state).toBe('LEARNING');
   });
 });

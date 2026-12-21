@@ -1,4 +1,9 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import type { Prisma } from '../../../generated/prisma/client';
 import type { RecallRating, SrsState } from '../../../generated/prisma/enums';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -11,7 +16,7 @@ import type {
   SrsSenseProgressResponseDto,
   SrsSummaryResponseDto,
 } from './dto/srs-response.dto';
-import { calculateSm2Review, SM2_DEFAULT_EASE_FACTOR } from './sm2.util';
+import { calculateSm2Review, isSessionEligibleForSrs, SM2_DEFAULT_EASE_FACTOR } from './sm2.util';
 import { ACTIVE_PUBLIC_DECK_WHERE, buildReadableProgressSenseWhere } from './srs-visibility.util';
 
 const MS_PER_DAY = 86_400_000;
@@ -525,11 +530,17 @@ export class SrsService {
 
     const existingLog = await tx.reviewLog.findUnique({
       where: { studyAnswerId },
-      select: { id: true, userId: true, senseId: true },
+      select: { id: true, userId: true, senseId: true, rating: true },
     });
     if (existingLog) {
-      if (existingLog.userId !== userId || existingLog.senseId !== senseId) {
-        throw new ConflictException('Bản ghi review_log không khớp chủ sở hữu hoặc nghĩa từ vựng');
+      if (
+        existingLog.userId !== userId ||
+        existingLog.senseId !== senseId ||
+        existingLog.rating !== rating
+      ) {
+        throw new ConflictException(
+          'Bản ghi review_log không khớp chủ sở hữu, nghĩa từ vựng hoặc mức đánh giá (rating)',
+        );
       }
       const existingProgress = await tx.userWordProgress.findUniqueOrThrow({
         where: { userId_senseId: { userId, senseId } },
@@ -539,6 +550,46 @@ export class SrsService {
         progress: this.mapProgressRow(existingProgress),
         reviewLogId: existingLog.id,
       };
+    }
+
+    // Defense-in-depth boundary check: verify study_answer origin & session eligibility
+    // (only DAILY_REVIEW + any mode, or DECK + FLASHCARD may mutate SRS).
+    const studyAnswer = await tx.studyAnswer.findUnique({
+      where: { id: studyAnswerId },
+      select: {
+        recallRating: true,
+        item: {
+          select: {
+            senseId: true,
+            session: {
+              select: {
+                userId: true,
+                source: true,
+                mode: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (
+      !studyAnswer ||
+      studyAnswer.item.session.userId !== userId ||
+      studyAnswer.item.senseId !== senseId ||
+      studyAnswer.recallRating !== rating
+    ) {
+      throw new ConflictException(
+        'Bản ghi study_answer không tồn tại hoặc không khớp người dùng, nghĩa từ vựng, mức đánh giá (rating)',
+      );
+    }
+
+    if (
+      !isSessionEligibleForSrs(studyAnswer.item.session.source, studyAnswer.item.session.mode)
+    ) {
+      throw new UnprocessableEntityException(
+        'Chỉ phiên DAILY_REVIEW hoặc phiên DECK chế độ FLASHCARD mới được phép cập nhật SRS',
+      );
     }
 
     await tx.$executeRaw`
@@ -608,9 +659,18 @@ export class SrsService {
       // Check if a concurrent identical replay of `studyAnswerId` just committed before throwing 409.
       const replayLog = await tx.reviewLog.findUnique({
         where: { studyAnswerId },
-        select: { id: true, userId: true, senseId: true },
+        select: { id: true, userId: true, senseId: true, rating: true },
       });
-      if (replayLog && replayLog.userId === userId && replayLog.senseId === senseId) {
+      if (replayLog) {
+        if (
+          replayLog.userId !== userId ||
+          replayLog.senseId !== senseId ||
+          replayLog.rating !== rating
+        ) {
+          throw new ConflictException(
+            'Bản ghi review_log không khớp chủ sở hữu, nghĩa từ vựng hoặc mức đánh giá (rating)',
+          );
+        }
         const latestProgress = await tx.userWordProgress.findUniqueOrThrow({
           where: { userId_senseId: { userId, senseId } },
         });

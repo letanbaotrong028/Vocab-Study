@@ -1,7 +1,9 @@
+import type { StudyMode } from '../../../generated/prisma/enums';
 import {
   calculateNextEaseFactor,
   calculateSm2Review,
   determineNextSrsState,
+  isSessionEligibleForSrs,
   mapCorrectnessToRecallRating,
   SM2_DEFAULT_EASE_FACTOR,
   SM2_MAX_EASE_FACTOR,
@@ -44,6 +46,24 @@ describe('sm2.util (API_SPEC.md Section 3.9)', () => {
     it('maps true -> GOOD and false -> AGAIN', () => {
       expect(mapCorrectnessToRecallRating(true)).toBe('GOOD');
       expect(mapCorrectnessToRecallRating(false)).toBe('AGAIN');
+    });
+  });
+
+  describe('isSessionEligibleForSrs', () => {
+    const allModes: StudyMode[] = ['FLASHCARD', 'QUIZ', 'LISTENING', 'TYPING', 'MATCHING'];
+
+    it('allows DAILY_REVIEW across all 5 study modes', () => {
+      for (const mode of allModes) {
+        expect(isSessionEligibleForSrs('DAILY_REVIEW', mode)).toBe(true);
+      }
+    });
+
+    it('allows DECK only for FLASHCARD and rejects QUIZ/LISTENING/TYPING/MATCHING', () => {
+      expect(isSessionEligibleForSrs('DECK', 'FLASHCARD')).toBe(true);
+      expect(isSessionEligibleForSrs('DECK', 'QUIZ')).toBe(false);
+      expect(isSessionEligibleForSrs('DECK', 'LISTENING')).toBe(false);
+      expect(isSessionEligibleForSrs('DECK', 'TYPING')).toBe(false);
+      expect(isSessionEligibleForSrs('DECK', 'MATCHING')).toBe(false);
     });
   });
 

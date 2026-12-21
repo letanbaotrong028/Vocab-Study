@@ -1,4 +1,9 @@
-import type { RecallRating, SrsState } from '../../../generated/prisma/enums';
+import type {
+  RecallRating,
+  SrsState,
+  StudyMode,
+  StudySource,
+} from '../../../generated/prisma/enums';
 
 export const SM2_DEFAULT_EASE_FACTOR = 2.5;
 export const SM2_MIN_EASE_FACTOR = 1.3;
@@ -47,6 +52,17 @@ export function roundTo2Decimals(value: number): number {
  */
 export function mapCorrectnessToRecallRating(isCorrect: boolean): RecallRating {
   return isCorrect ? 'GOOD' : 'AGAIN';
+}
+
+/**
+ * Determines whether a study session is allowed to update SRS progress & append ReviewLog
+ * per API_SPEC.md Sections 3.8 & 3.9:
+ * - DAILY_REVIEW + any mode -> true
+ * - DECK + FLASHCARD -> true
+ * - DECK + QUIZ | LISTENING | TYPING | MATCHING -> false (pure practice only)
+ */
+export function isSessionEligibleForSrs(source: StudySource, mode: StudyMode): boolean {
+  return source === 'DAILY_REVIEW' || mode === 'FLASHCARD';
 }
 
 /**
