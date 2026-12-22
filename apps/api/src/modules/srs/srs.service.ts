@@ -584,9 +584,7 @@ export class SrsService {
       );
     }
 
-    if (
-      !isSessionEligibleForSrs(studyAnswer.item.session.source, studyAnswer.item.session.mode)
-    ) {
+    if (!isSessionEligibleForSrs(studyAnswer.item.session.source, studyAnswer.item.session.mode)) {
       throw new UnprocessableEntityException(
         'Chỉ phiên DAILY_REVIEW hoặc phiên DECK chế độ FLASHCARD mới được phép cập nhật SRS',
       );

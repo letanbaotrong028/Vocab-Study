@@ -501,7 +501,7 @@ export class UsersService {
           itemCount: true,
           startedAt: true,
           deck: {
-            select: { title: true },
+            select: { title: true, moderationStatus: true },
           },
           items: {
             select: {
@@ -597,7 +597,10 @@ export class UsersService {
         mode: activeSession.mode,
         source: activeSession.source,
         deckId: activeSession.deckId,
-        deckTitle: activeSession.deck?.title ?? activeSession.deckTitleSnapshot ?? null,
+        deckTitle:
+          activeSession.deck?.moderationStatus && activeSession.deck.moderationStatus !== 'ACTIVE'
+            ? 'Bộ từ không còn khả dụng'
+            : (activeSession.deck?.title ?? activeSession.deckTitleSnapshot ?? null),
         itemCount: activeSession.itemCount,
         answeredCount,
         startedAt: activeSession.startedAt,
