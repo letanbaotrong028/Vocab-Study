@@ -50,6 +50,7 @@ import type {
 import {
   calculateServerSessionXp,
   generateStudySessionItems,
+  getPrimaryMeaningLabel,
   gradeObjectiveAnswer,
   isAnswerCountedCorrect,
   LEARNING_DEFAULT_SESSION_LIMIT,
@@ -403,6 +404,7 @@ export class LearningService {
 
       let deckTitleSnapshot: string | null = null;
       let candidates: LearningSenseCandidate[] = [];
+      let selectedSenses: LearningSenseCandidate[];
 
       if (dto.source === 'DECK') {
         const deckId = dto.deckId!;
@@ -412,23 +414,33 @@ export class LearningService {
         if (candidates.length === 0) {
           throw new UnprocessableEntityException('Bộ từ chưa có từ vựng nào để bắt đầu học');
         }
+        if (dto.mode === 'MATCHING') {
+          selectedSenses = selectUnambiguousMatchingSenses(candidates, effectiveLimit);
+          if (selectedSenses.length < 2) {
+            throw new UnprocessableEntityException(
+              'Chế độ ghép cặp yêu cầu ít nhất 2 từ có thuật ngữ và nghĩa khác nhau rõ ràng',
+            );
+          }
+        } else {
+          selectedSenses = candidates.slice(0, effectiveLimit);
+        }
       } else {
-        candidates = await this.loadDailyReviewSenseCandidates(tx, userId, effectiveLimit);
-        if (candidates.length === 0) {
+        const dailyResult = await this.loadDailyReviewSenseCandidates(
+          tx,
+          userId,
+          effectiveLimit,
+          dto.mode,
+        );
+        if (!dailyResult.hasAnyDueWords) {
           throw new UnprocessableEntityException('Hiện chưa có từ nào đến hạn ôn tập hôm nay');
         }
-      }
-
-      let selectedSenses: LearningSenseCandidate[];
-      if (dto.mode === 'MATCHING') {
-        selectedSenses = selectUnambiguousMatchingSenses(candidates, effectiveLimit);
-        if (selectedSenses.length < 2) {
+        candidates = dailyResult.candidates;
+        selectedSenses = dailyResult.selectedSenses;
+        if (dto.mode === 'MATCHING' && selectedSenses.length < 2) {
           throw new UnprocessableEntityException(
             'Chế độ ghép cặp yêu cầu ít nhất 2 từ có thuật ngữ và nghĩa khác nhau rõ ràng',
           );
         }
-      } else {
-        selectedSenses = candidates.slice(0, effectiveLimit);
       }
 
       let distractorPool: LearningDistractorCandidate[] = [];
@@ -616,14 +628,30 @@ export class LearningService {
     }
 
     const isDeckModeratedOrUnavailable = this.isDeckModeratedOrOwnerInactive(session.deck);
+    const senseIds = [...new Set(session.items.map((item) => item.senseId))];
+    const readableSenseIds =
+      !isDeckModeratedOrUnavailable && senseIds.length > 0
+        ? new Set(
+            (
+              await this.prisma.vocabularySense.findMany({
+                where: {
+                  id: { in: senseIds },
+                  ...buildReadableProgressSenseWhere(userId),
+                },
+                select: { id: true },
+              })
+            ).map((row) => row.id),
+          )
+        : new Set<string>();
 
     const items: StudySessionItemResponseDto[] = session.items.map((item) => {
       const answered = item.answer !== null;
+      const isItemUnavailable = isDeckModeratedOrUnavailable || !readableSenseIds.has(item.senseId);
       return {
         id: item.id,
         senseId: item.senseId,
         position: item.position,
-        promptSnapshot: isDeckModeratedOrUnavailable
+        promptSnapshot: isItemUnavailable
           ? { unavailable: true }
           : this.asJsonRecord(item.promptSnapshot),
         answered,
@@ -637,9 +665,8 @@ export class LearningService {
               answeredAt: item.answer.answeredAt,
             }
           : null,
-        // STRICT ANTI-CHEAT: NEVER reveal `answerSpec` while unanswered or if the deck was moderated!
-        revealedAnswer:
-          answered && !isDeckModeratedOrUnavailable ? this.asJsonRecord(item.answerSpec) : null,
+        // STRICT ANTI-CHEAT: NEVER reveal `answerSpec` while unanswered or if content was moderated!
+        revealedAnswer: answered && !isItemUnavailable ? this.asJsonRecord(item.answerSpec) : null,
       };
     });
 
@@ -744,6 +771,21 @@ export class LearningService {
           },
         },
       });
+
+      // Re-verify per-sense visibility/moderation (covers DAILY_REVIEW where deck_id is null
+      // as well as DECK sessions whose individual senses were later moderated or archived).
+      const readableSense = await tx.vocabularySense.findFirst({
+        where: {
+          id: item.senseId,
+          ...buildReadableProgressSenseWhere(userId),
+        },
+        select: { id: true },
+      });
+      if (!readableSense) {
+        throw new ConflictException(
+          'Từ vựng trong câu hỏi này không còn khả dụng, vui lòng hủy phiên học',
+        );
+      }
 
       const promptSnapshot = item.promptSnapshot as unknown as StudyPromptSnapshot;
       const answerSpec = item.answerSpec as unknown as StudyAnswerSpec;
@@ -963,7 +1005,30 @@ export class LearningService {
         },
       });
 
+      const uniqueSenseIds = [...new Set(items.map((item) => item.senseId))];
+      const readableSenseIds =
+        !isDeckUnavailable && uniqueSenseIds.length > 0
+          ? new Set(
+              (
+                await tx.vocabularySense.findMany({
+                  where: {
+                    id: { in: uniqueSenseIds },
+                    ...buildReadableProgressSenseWhere(userId),
+                  },
+                  select: { id: true },
+                })
+              ).map((row) => row.id),
+            )
+          : new Set<string>();
+
       if (session.status === 'IN_PROGRESS') {
+        const hasUnavailableSense = uniqueSenseIds.some((id) => !readableSenseIds.has(id));
+        if (hasUnavailableSense) {
+          throw new ConflictException(
+            'Phiên học chứa nội dung không còn khả dụng theo chính sách kiểm duyệt, vui lòng hủy phiên học',
+          );
+        }
+
         const answeredItems = items.filter((item) => item.answer !== null);
         if (
           items.length === 0 ||
@@ -985,7 +1050,7 @@ export class LearningService {
         }
         if (isAnswerCountedCorrect(answer)) {
           correctCount += 1;
-        } else if (!isDeckUnavailable) {
+        } else if (!isDeckUnavailable && readableSenseIds.has(item.senseId)) {
           wordsToReview.push({
             senseId: item.senseId,
             term: item.sense.entry.term,
@@ -1314,65 +1379,166 @@ export class LearningService {
     tx: Prisma.TransactionClient,
     userId: string,
     limit: number,
-  ): Promise<LearningSenseCandidate[]> {
+    mode: StudyMode,
+  ): Promise<{
+    hasAnyDueWords: boolean;
+    candidates: LearningSenseCandidate[];
+    selectedSenses: LearningSenseCandidate[];
+  }> {
     const now = new Date();
-    // Over-fetch slightly so MATCHING can still deduplicate ambiguous terms/meanings cleanly.
-    const fetchLimit = Math.min(limit * 2, 100);
+    const senseSelect = {
+      id: true,
+      entryId: true,
+      partOfSpeech: true,
+      meaningVi: true,
+      definitionEn: true,
+      synonyms: true,
+      antonyms: true,
+      entry: {
+        select: {
+          term: true,
+          normalizedTerm: true,
+          language: true,
+          ipa: true,
+          audioUrl: true,
+        },
+      },
+      examples: {
+        orderBy: [{ position: 'asc' as const }, { id: 'asc' as const }],
+        select: {
+          sentenceEn: true,
+          translationVi: true,
+        },
+      },
+    };
 
-    const rows = await tx.userWordProgress.findMany({
-      where: {
+    if (mode !== 'MATCHING') {
+      const rows = await tx.userWordProgress.findMany({
+        where: {
+          userId,
+          dueAt: { lte: now },
+          sense: buildReadableProgressSenseWhere(userId),
+        },
+        orderBy: [{ dueAt: 'asc' }, { senseId: 'asc' }],
+        take: limit,
+        select: { sense: { select: senseSelect } },
+      });
+
+      const candidates = rows.map((row) => this.mapSenseRowToCandidate(row.sense));
+      return {
+        hasAnyDueWords: candidates.length > 0,
+        candidates,
+        selectedSenses: candidates,
+      };
+    }
+
+    // For MATCHING, scan overdue words in deterministic keyset-paginated batches (dueAt ASC, senseId ASC)
+    // until `limit` strictly unambiguous (distinct term + distinct meaning) pairs are collected or queue ends.
+    const batchSize = Math.min(Math.max(limit * 2, 40), 100);
+    const maxBatches = 50;
+    const selected: LearningSenseCandidate[] = [];
+    const usedTerms = new Set<string>();
+    const usedMeanings = new Set<string>();
+    let hasAnyDueWords = false;
+    let cursorDueAt: Date | null = null;
+    let cursorSenseId: string | null = null;
+
+    for (let batch = 0; batch < maxBatches && selected.length < limit; batch += 1) {
+      const batchWhere: Prisma.UserWordProgressWhereInput = {
         userId,
         dueAt: { lte: now },
         sense: buildReadableProgressSenseWhere(userId),
-      },
-      orderBy: [{ dueAt: 'asc' }, { senseId: 'asc' }],
-      take: fetchLimit,
-      select: {
-        sense: {
-          select: {
-            id: true,
-            entryId: true,
-            partOfSpeech: true,
-            meaningVi: true,
-            definitionEn: true,
-            synonyms: true,
-            antonyms: true,
-            entry: {
-              select: {
-                term: true,
-                normalizedTerm: true,
-                language: true,
-                ipa: true,
-                audioUrl: true,
-              },
-            },
-            examples: {
-              orderBy: [{ position: 'asc' }, { id: 'asc' }],
-              select: {
-                sentenceEn: true,
-                translationVi: true,
-              },
-            },
-          },
-        },
-      },
-    });
+        ...(cursorDueAt && cursorSenseId
+          ? {
+              OR: [
+                { dueAt: { gt: cursorDueAt } },
+                { dueAt: cursorDueAt, senseId: { gt: cursorSenseId } },
+              ],
+            }
+          : {}),
+      };
 
-    return rows.map((row) => ({
-      senseId: row.sense.id,
-      entryId: row.sense.entryId,
-      term: row.sense.entry.term,
-      normalizedTerm: row.sense.entry.normalizedTerm,
-      language: row.sense.entry.language,
-      ipa: row.sense.entry.ipa,
-      audioUrl: row.sense.entry.audioUrl,
-      partOfSpeech: row.sense.partOfSpeech,
-      meaningVi: row.sense.meaningVi,
-      definitionEn: row.sense.definitionEn,
-      synonyms: row.sense.synonyms,
-      antonyms: row.sense.antonyms,
-      examples: row.sense.examples,
-    }));
+      const rows = await tx.userWordProgress.findMany({
+        where: batchWhere,
+        orderBy: [{ dueAt: 'asc' }, { senseId: 'asc' }],
+        take: batchSize,
+        select: {
+          dueAt: true,
+          senseId: true,
+          sense: { select: senseSelect },
+        },
+      });
+
+      if (rows.length === 0) {
+        break;
+      }
+      hasAnyDueWords = true;
+
+      for (const row of rows) {
+        const candidate = this.mapSenseRowToCandidate(row.sense);
+        const termKey = candidate.normalizedTerm.trim().toLowerCase();
+        const meaningKey = getPrimaryMeaningLabel(candidate).toLowerCase();
+        if (!termKey || !meaningKey || usedTerms.has(termKey) || usedMeanings.has(meaningKey)) {
+          continue;
+        }
+        usedTerms.add(termKey);
+        usedMeanings.add(meaningKey);
+        selected.push(candidate);
+        if (selected.length >= limit) {
+          break;
+        }
+      }
+
+      if (rows.length < batchSize) {
+        break;
+      }
+      const last = rows[rows.length - 1];
+      if (!last.dueAt) {
+        break;
+      }
+      cursorDueAt = last.dueAt;
+      cursorSenseId = last.senseId;
+    }
+
+    return {
+      hasAnyDueWords,
+      candidates: selected,
+      selectedSenses: selected,
+    };
+  }
+
+  private mapSenseRowToCandidate(sense: {
+    id: string;
+    entryId: string;
+    partOfSpeech: string | null;
+    meaningVi: string | null;
+    definitionEn: string | null;
+    synonyms: string[];
+    antonyms: string[];
+    entry: {
+      term: string;
+      normalizedTerm: string;
+      language: string;
+      ipa: string | null;
+      audioUrl: string | null;
+    };
+    examples: Array<{ sentenceEn: string; translationVi: string | null }>;
+  }): LearningSenseCandidate {
+    return {
+      senseId: sense.id,
+      entryId: sense.entryId,
+      term: sense.entry.term,
+      normalizedTerm: sense.entry.normalizedTerm,
+      language: sense.entry.language,
+      ipa: sense.entry.ipa,
+      audioUrl: sense.entry.audioUrl,
+      partOfSpeech: sense.partOfSpeech,
+      meaningVi: sense.meaningVi,
+      definitionEn: sense.definitionEn,
+      synonyms: sense.synonyms,
+      antonyms: sense.antonyms,
+      examples: sense.examples,
+    };
   }
 
   private async buildDistractorPool(

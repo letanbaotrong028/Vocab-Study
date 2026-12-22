@@ -705,8 +705,8 @@ describe('SRS Module Integration (Real PostgreSQL)', () => {
   });
 
   it('5. Moderation vs Republish: HIDDEN PUBLIC deck sense is excluded from /srs/due, /srs/summary, /users/me/dashboard, and /srs/progress/:senseId, while deprecated ACTIVE republished snapshot sense remains readable', async () => {
-    const author = await createVerifiedUser('mod-author');
-    const learner = await createVerifiedUser('mod-learner');
+    const author = await createVerifiedUser('mod-author', true);
+    const learner = await createVerifiedUser('mod-learner', true);
 
     // Author creates two PRIVATE decks with PRIVATE words and publishes both to PUBLIC
     const wMod = await request(app.getHttpServer())
@@ -845,6 +845,28 @@ describe('SRS Module Integration (Real PostgreSQL)', () => {
       .set('Authorization', `Bearer ${learner.accessToken}`)
       .expect(200);
     expect(repubProgressRes.body.progress.state).toBe('REVIEW');
+
+    // Defense-in-depth at SRS write boundary: applyReviewInTx MUST reject moderated HIDDEN sense (409)
+    // and leave review_logs untouched.
+    const hiddenAnswerId = await createStudyAnswerFixture(learner.id, modPubItem.senseId, 'GOOD', {
+      source: 'DAILY_REVIEW',
+      mode: 'FLASHCARD',
+    });
+    await expect(
+      prisma.$transaction((tx) =>
+        srsService.applyReviewInTx({
+          tx,
+          userId: learner.id,
+          senseId: modPubItem.senseId,
+          studyAnswerId: hiddenAnswerId,
+          rating: 'GOOD',
+        }),
+      ),
+    ).rejects.toThrow(ConflictException);
+    const hiddenLogCount = await prisma.reviewLog.count({
+      where: { userId: learner.id, senseId: modPubItem.senseId },
+    });
+    expect(hiddenLogCount).toBe(0);
   });
 
   it('6. Session eligibility guard: DECK + QUIZ/LISTENING/TYPING/MATCHING cannot mutate UserWordProgress or create ReviewLog, while DECK + FLASHCARD and DAILY_REVIEW + QUIZ succeed', async () => {

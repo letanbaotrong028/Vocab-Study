@@ -1001,4 +1001,207 @@ describe('Learning Module Integration (Real PostgreSQL)', () => {
     expect(awardedRow).not.toBeNull();
     expect(zeroXpEventCount).toBe(0);
   });
+
+  it('8. P1 regression: DAILY_REVIEW blocks moderated HIDDEN PUBLIC sense across GET, submitAnswer, and complete (zero ReviewLog, zero XP), while abandon still succeeds', async () => {
+    const author = await createVerifiedUser('dr-mod-author', true);
+    const learner = await createVerifiedUser('dr-mod-learner', true);
+
+    const privWord = await request(app.getHttpServer())
+      .post('/api/v1/vocabulary/entries')
+      .set('Authorization', `Bearer ${author.accessToken}`)
+      .send({
+        term: `drmod-${randomUUID().slice(0, 6)}`,
+        sense: { meaningVi: 'từ PUBLIC sẽ bị ẩn trong lúc đang ôn DAILY_REVIEW' },
+      })
+      .expect(201);
+
+    const srcDeckId = await createPrivateDeckWithSenses(
+      author.accessToken,
+      'Daily Review Moderation Deck',
+      [privWord.body.createdSense.id],
+    );
+    const pubRes = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${srcDeckId}/publish`)
+      .set('Authorization', `Bearer ${author.accessToken}`)
+      .send({})
+      .expect(201);
+    const pubDeckId = pubRes.body.publicDeckId as string;
+    const pubItem = await prisma.deckItem.findFirstOrThrow({ where: { deckId: pubDeckId } });
+
+    // Learner previously studied pubItem.senseId and it is now due for DAILY_REVIEW
+    const goodWord = await createGlobalWord('drgood', 'từ GLOBAL bình thường', {
+      willHaveImmutableHistory: true,
+    });
+    const pastDue = new Date(Date.now() - 2 * MS_PER_HOUR);
+    await prisma.userWordProgress.createMany({
+      data: [
+        {
+          userId: learner.id,
+          senseId: pubItem.senseId,
+          state: 'LEARNING',
+          repetitionCount: 1,
+          intervalDays: 1,
+          easeFactor: '2.50',
+          dueAt: new Date(pastDue.getTime() - 10_000),
+          reviewCount: 1,
+          rowVersion: 1,
+        },
+        {
+          userId: learner.id,
+          senseId: goodWord.senseId,
+          state: 'LEARNING',
+          repetitionCount: 1,
+          intervalDays: 1,
+          easeFactor: '2.50',
+          dueAt: pastDue,
+          reviewCount: 1,
+          rowVersion: 1,
+        },
+      ],
+    });
+
+    // 1. Learner starts a DAILY_REVIEW session (deckId = null) capturing both senses
+    const startRes = await request(app.getHttpServer())
+      .post('/api/v1/learning/sessions')
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .set('Idempotency-Key', `dr-mod-${randomUUID()}`)
+      .send({ source: 'DAILY_REVIEW', mode: 'FLASHCARD' })
+      .expect(201);
+
+    const sessionId = startRes.body.id as string;
+    const pubSessionItem = (startRes.body.items as Array<{ id: string; senseId: string }>).find(
+      (i) => i.senseId === pubItem.senseId,
+    )!;
+    const goodSessionItem = (startRes.body.items as Array<{ id: string; senseId: string }>).find(
+      (i) => i.senseId === goodWord.senseId,
+    )!;
+
+    // Learner answers the healthy GLOBAL word first before moderation happens
+    await request(app.getHttpServer())
+      .post(`/api/v1/learning/sessions/${sessionId}/items/${goodSessionItem.id}/answer`)
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .send({ recallRating: 'GOOD' })
+      .expect(200);
+
+    // 2. Admin moderates the PUBLIC deck to HIDDEN mid-session!
+    await prisma.deck.update({
+      where: { id: pubDeckId },
+      data: { moderationStatus: 'HIDDEN' },
+    });
+
+    // 3. GET /sessions/:id redacts the HIDDEN sense's promptSnapshot & revealedAnswer (while keeping healthy GLOBAL item readable)
+    const detailRes = await request(app.getHttpServer())
+      .get(`/api/v1/learning/sessions/${sessionId}`)
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .expect(200);
+
+    const detailPubItem = (
+      detailRes.body.items as Array<{
+        id: string;
+        promptSnapshot: Record<string, unknown>;
+        revealedAnswer: unknown;
+      }>
+    ).find((i) => i.id === pubSessionItem.id)!;
+    expect(detailPubItem.promptSnapshot).toEqual({ unavailable: true });
+    expect(detailPubItem.revealedAnswer).toBeNull();
+
+    // 4. submitAnswer on the HIDDEN sense -> 409 Conflict; ZERO ReviewLog created for it!
+    await request(app.getHttpServer())
+      .post(`/api/v1/learning/sessions/${sessionId}/items/${pubSessionItem.id}/answer`)
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .send({ recallRating: 'GOOD' })
+      .expect(409);
+
+    const [hiddenReviewLogs, progressRow] = await Promise.all([
+      prisma.reviewLog.count({ where: { userId: learner.id, senseId: pubItem.senseId } }),
+      prisma.userWordProgress.findUniqueOrThrow({
+        where: { userId_senseId: { userId: learner.id, senseId: pubItem.senseId } },
+      }),
+    ]);
+    expect(hiddenReviewLogs).toBe(0);
+    expect(progressRow.rowVersion).toBe(1);
+
+    // 5. Completing this DAILY_REVIEW session containing moderated content -> 409 Conflict, ZERO XP granted!
+    await request(app.getHttpServer())
+      .post(`/api/v1/learning/sessions/${sessionId}/complete`)
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .send({})
+      .expect(409);
+
+    const xpCount = await prisma.xpEvent.count({ where: { userId: learner.id } });
+    expect(xpCount).toBe(0);
+
+    // 6. Abandoning the session STILL succeeds so learner is never stuck
+    await request(app.getHttpServer())
+      .post(`/api/v1/learning/sessions/${sessionId}/abandon`)
+      .set('Authorization', `Bearer ${learner.accessToken}`)
+      .expect(200);
+  });
+
+  it('9. P2 regression: DAILY_REVIEW + MATCHING paginates past duplicate-meaning overdue words across batches to collect limit=2 unambiguous pairs', async () => {
+    const user = await createVerifiedUser('dr-match-batch', true);
+
+    // Create 42 overdue GLOBAL words: first 41 share meaningVi='lớn' (exceeding single batch size 40!),
+    // while the 42nd word has distinct meaningVi='nhỏ'.
+    const baseDueMs = Date.now() - 10 * MS_PER_HOUR;
+    const progressRows: Array<{
+      userId: string;
+      senseId: string;
+      state: 'LEARNING';
+      repetitionCount: number;
+      intervalDays: number;
+      easeFactor: string;
+      dueAt: Date;
+      reviewCount: number;
+      rowVersion: number;
+    }> = [];
+
+    let firstLargeSenseId = '';
+    for (let i = 0; i < 41; i += 1) {
+      const w = await createGlobalWord(`bigsyn${i}`, 'lớn', { willHaveImmutableHistory: true });
+      if (i === 0) {
+        firstLargeSenseId = w.senseId;
+      }
+      progressRows.push({
+        userId: user.id,
+        senseId: w.senseId,
+        state: 'LEARNING',
+        repetitionCount: 1,
+        intervalDays: 1,
+        easeFactor: '2.50',
+        dueAt: new Date(baseDueMs + i * 1_000),
+        reviewCount: 1,
+        rowVersion: 1,
+      });
+    }
+
+    const smallWord = await createGlobalWord('smallsyn', 'nhỏ', { willHaveImmutableHistory: true });
+    progressRows.push({
+      userId: user.id,
+      senseId: smallWord.senseId,
+      state: 'LEARNING',
+      repetitionCount: 1,
+      intervalDays: 1,
+      easeFactor: '2.50',
+      dueAt: new Date(baseDueMs + 41 * 1_000),
+      reviewCount: 1,
+      rowVersion: 1,
+    });
+
+    await prisma.userWordProgress.createMany({ data: progressRows });
+
+    // Request limit=2 -> must scan across batch boundary past the 41 duplicates and pair bigsyn0 ('lớn') with smallsyn ('nhỏ')!
+    const startRes = await request(app.getHttpServer())
+      .post('/api/v1/learning/sessions')
+      .set('Authorization', `Bearer ${user.accessToken}`)
+      .set('Idempotency-Key', `dr-match-${randomUUID()}`)
+      .send({ source: 'DAILY_REVIEW', mode: 'MATCHING', limit: 2 })
+      .expect(201);
+
+    expect(startRes.body.items).toHaveLength(2);
+    const pickedSenseIds = (startRes.body.items as Array<{ senseId: string }>)
+      .map((i) => i.senseId)
+      .sort();
+    expect(pickedSenseIds).toEqual([firstLargeSenseId, smallWord.senseId].sort());
+  });
 });

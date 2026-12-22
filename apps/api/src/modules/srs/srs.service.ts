@@ -590,6 +590,19 @@ export class SrsService {
       );
     }
 
+    // Defense-in-depth moderation/visibility check at SRS write boundary:
+    // prevent updating SRS for archived, foreign PRIVATE, or moderated HIDDEN/REMOVED PUBLIC senses.
+    const readableSense = await tx.vocabularySense.findFirst({
+      where: {
+        id: senseId,
+        ...buildReadableProgressSenseWhere(userId),
+      },
+      select: { id: true },
+    });
+    if (!readableSense) {
+      throw new ConflictException('Nghĩa từ vựng này không còn khả dụng để cập nhật SRS');
+    }
+
     await tx.$executeRaw`
       INSERT INTO user_word_progress (user_id, sense_id, updated_at)
       VALUES (${userId}::uuid, ${senseId}::uuid, ${reviewedAt})

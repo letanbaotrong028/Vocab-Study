@@ -53,9 +53,27 @@ describe('learning-engine.util', () => {
       expect(levenshteinDistance('completely', 'empirical')).toBeGreaterThan(2);
     });
 
-    it('masks target term inside definitionEn without leaking answer', () => {
+    it('masks target term inside definitionEn including punctuation/symbol/Unicode terms (C++, .NET, A+, café)', () => {
       expect(maskTermInDefinition('An empirical study tests empirical data.', 'empirical')).toBe(
         'An _____ study tests _____ data.',
+      );
+      expect(maskTermInDefinition('Nonempirical data stays intact.', 'empirical')).toBe(
+        'Nonempirical data stays intact.',
+      );
+      expect(maskTermInDefinition('A C++ programmer uses C++ daily.', 'C++')).toBe(
+        'A _____ programmer uses _____ daily.',
+      );
+      expect(maskTermInDefinition('Wrapped in parentheses (C++).', 'C++')).toBe(
+        'Wrapped in parentheses (_____).',
+      );
+      expect(maskTermInDefinition('Build APIs with .NET and .net core.', '.NET')).toBe(
+        'Build APIs with _____ and _____ core.',
+      );
+      expect(maskTermInDefinition('She earned an A+ grade (A+!) not A+B.', 'A+')).toBe(
+        'She earned an _____ grade (_____!) not A+B.',
+      );
+      expect(maskTermInDefinition('A cozy café near the plaza.', 'café')).toBe(
+        'A cozy _____ near the plaza.',
       );
     });
   });
@@ -176,6 +194,23 @@ describe('learning-engine.util', () => {
         expect(withoutAudio.promptSnapshot.audioAvailable).toBe(false);
         expect(withoutAudio.promptSnapshot.fallbackHint?.meaningVi).toBe('giả thuyết nghiên cứu');
         expect(withoutAudio.promptSnapshot.fallbackHint?.definitionEn).not.toContain('hypothesis');
+      }
+
+      // Symbol term (C++) must also be masked in LISTENING fallbackHint when audio is unavailable
+      const cppSense = makeSense('s-cpp', 'C++', 'ngôn ngữ lập trình C++', {
+        audioUrl: null,
+        definitionEn: 'A C++ compiler compiles C++ programs.',
+      });
+      const cppListen = generateStudySessionItems({
+        mode: 'LISTENING',
+        selectedSenses: [cppSense],
+        distractorPool: distractors,
+        rng: deterministicRng,
+      })[0];
+      if (cppListen.promptSnapshot.kind === 'LISTENING') {
+        expect(cppListen.promptSnapshot.fallbackHint?.definitionEn).toBe(
+          'A _____ compiler compiles _____ programs.',
+        );
       }
     });
 

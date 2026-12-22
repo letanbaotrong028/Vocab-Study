@@ -215,7 +215,9 @@ export function normalizeTypingInput(raw: string): string {
 
 /**
  * Masks occurrences of the target term inside an English definition so TYPING prompts
- * never accidentally leak the answer verbatim.
+ * and LISTENING fallback hints never accidentally leak the answer verbatim.
+ * Uses Unicode word-character lookarounds (`[\p{L}\p{N}_]`) instead of `\b` so terms
+ * starting/ending with punctuation or symbols (e.g. `C++`, `.NET`, `A+`) are masked reliably.
  */
 export function maskTermInDefinition(definitionEn: string | null, term: string): string | null {
   if (!definitionEn) {
@@ -226,7 +228,7 @@ export function maskTermInDefinition(definitionEn: string | null, term: string):
     return definitionEn;
   }
   const escaped = trimmedTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`\\b${escaped}\\b`, 'gi');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'giu');
   return definitionEn.replace(pattern, '_____');
 }
 
