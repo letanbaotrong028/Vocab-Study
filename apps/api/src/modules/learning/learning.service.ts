@@ -644,14 +644,19 @@ export class LearningService {
           )
         : new Set<string>();
 
+    // Session-wide moderation redaction: in MATCHING / QUIZ / LISTENING, sibling items embed
+    // meanings/terms from other senses in the same session (boardRightCards / options).
+    // If ANY sense in the session is no longer readable, redact every item in the session.
+    const isSessionUnavailable =
+      isDeckModeratedOrUnavailable || senseIds.some((id) => !readableSenseIds.has(id));
+
     const items: StudySessionItemResponseDto[] = session.items.map((item) => {
       const answered = item.answer !== null;
-      const isItemUnavailable = isDeckModeratedOrUnavailable || !readableSenseIds.has(item.senseId);
       return {
         id: item.id,
         senseId: item.senseId,
         position: item.position,
-        promptSnapshot: isItemUnavailable
+        promptSnapshot: isSessionUnavailable
           ? { unavailable: true }
           : this.asJsonRecord(item.promptSnapshot),
         answered,
@@ -665,8 +670,9 @@ export class LearningService {
               answeredAt: item.answer.answeredAt,
             }
           : null,
-        // STRICT ANTI-CHEAT: NEVER reveal `answerSpec` while unanswered or if content was moderated!
-        revealedAnswer: answered && !isItemUnavailable ? this.asJsonRecord(item.answerSpec) : null,
+        // STRICT ANTI-CHEAT: NEVER reveal `answerSpec` while unanswered or if session content was moderated!
+        revealedAnswer:
+          answered && !isSessionUnavailable ? this.asJsonRecord(item.answerSpec) : null,
       };
     });
 
@@ -772,18 +778,26 @@ export class LearningService {
         },
       });
 
-      // Re-verify per-sense visibility/moderation (covers DAILY_REVIEW where deck_id is null
-      // as well as DECK sessions whose individual senses were later moderated or archived).
-      const readableSense = await tx.vocabularySense.findFirst({
-        where: {
-          id: item.senseId,
-          ...buildReadableProgressSenseWhere(userId),
-        },
-        select: { id: true },
+      // Session-wide visibility/moderation check: if ANY sense in the session is no longer readable
+      // (including in DAILY_REVIEW where deck_id is null and sibling items share options/boardRightCards),
+      // block new answers on the entire session so the learner cleanly abandons it.
+      const sessionSenseRows = await tx.studySessionItem.findMany({
+        where: { sessionId },
+        select: { senseId: true },
       });
-      if (!readableSense) {
+      const uniqueSessionSenseIds = [...new Set(sessionSenseRows.map((row) => row.senseId))];
+      const readableSessionSenseCount =
+        uniqueSessionSenseIds.length > 0
+          ? await tx.vocabularySense.count({
+              where: {
+                id: { in: uniqueSessionSenseIds },
+                ...buildReadableProgressSenseWhere(userId),
+              },
+            })
+          : 0;
+      if (readableSessionSenseCount < uniqueSessionSenseIds.length) {
         throw new ConflictException(
-          'Từ vựng trong câu hỏi này không còn khả dụng, vui lòng hủy phiên học',
+          'Phiên học chứa nội dung không còn khả dụng theo chính sách kiểm duyệt, vui lòng hủy phiên học',
         );
       }
 

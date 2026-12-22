@@ -1204,4 +1204,155 @@ describe('Learning Module Integration (Real PostgreSQL)', () => {
       .sort();
     expect(pickedSenseIds).toEqual([firstLargeSenseId, smallWord.senseId].sort());
   });
+
+  it('10. P1 cross-item leak regression: DAILY_REVIEW in MATCHING, QUIZ, and LISTENING redacts ALL items when any PUBLIC sense is moderated HIDDEN so no term/meaning leaks via sibling options or boardRightCards', async () => {
+    const author = await createVerifiedUser('crossleak-author', true);
+    const learner = await createVerifiedUser('crossleak-learner', true);
+
+    const secretTerm = `violatingterm${randomUUID().slice(0, 6)}`;
+    const secretMeaning = `nội dung vi phạm đặc thù ${randomUUID().slice(0, 6)}`;
+
+    const privWord = await request(app.getHttpServer())
+      .post('/api/v1/vocabulary/entries')
+      .set('Authorization', `Bearer ${author.accessToken}`)
+      .send({
+        term: secretTerm,
+        sense: { meaningVi: secretMeaning },
+      })
+      .expect(201);
+
+    const srcDeckId = await createPrivateDeckWithSenses(author.accessToken, 'Cross Leak Deck', [
+      privWord.body.createdSense.id,
+    ]);
+    const pubRes = await request(app.getHttpServer())
+      .post(`/api/v1/decks/${srcDeckId}/publish`)
+      .set('Authorization', `Bearer ${author.accessToken}`)
+      .send({})
+      .expect(201);
+    const pubDeckId = pubRes.body.publicDeckId as string;
+    const pubItem = await prisma.deckItem.findFirstOrThrow({ where: { deckId: pubDeckId } });
+
+    const healthyWord = await createGlobalWord('healthyword', 'nghĩa hoàn toàn hợp lệ', {
+      willHaveImmutableHistory: true,
+    });
+
+    const pastDue = new Date(Date.now() - 3 * MS_PER_HOUR);
+    await prisma.userWordProgress.createMany({
+      data: [
+        {
+          userId: learner.id,
+          senseId: pubItem.senseId,
+          state: 'LEARNING',
+          repetitionCount: 1,
+          intervalDays: 1,
+          easeFactor: '2.50',
+          dueAt: new Date(pastDue.getTime() - 10_000),
+          reviewCount: 1,
+          rowVersion: 1,
+        },
+        {
+          userId: learner.id,
+          senseId: healthyWord.senseId,
+          state: 'LEARNING',
+          repetitionCount: 1,
+          intervalDays: 1,
+          easeFactor: '2.50',
+          dueAt: pastDue,
+          reviewCount: 1,
+          rowVersion: 1,
+        },
+      ],
+    });
+
+    // Create DAILY_REVIEW sessions in ALL THREE cross-item modes BEFORE moderation happens
+    const modes: Array<'MATCHING' | 'QUIZ' | 'LISTENING'> = ['MATCHING', 'QUIZ', 'LISTENING'];
+    const createdSessions: Array<{
+      mode: 'MATCHING' | 'QUIZ' | 'LISTENING';
+      sessionId: string;
+      healthyItemId: string;
+      sampleAnswer: Record<string, unknown>;
+    }> = [];
+
+    for (const mode of modes) {
+      const startRes = await request(app.getHttpServer())
+        .post('/api/v1/learning/sessions')
+        .set('Authorization', `Bearer ${learner.accessToken}`)
+        .set('Idempotency-Key', `crossleak-${mode}-${randomUUID()}`)
+        .send({ source: 'DAILY_REVIEW', mode })
+        .expect(201);
+
+      // Confirm that before moderation, the hidden term/meaning was indeed embedded across the session
+      const preJson = JSON.stringify(startRes.body);
+      expect(preJson.includes(secretTerm) || preJson.includes(secretMeaning)).toBe(true);
+
+      const healthyItem = (
+        startRes.body.items as Array<{
+          id: string;
+          senseId: string;
+          promptSnapshot: Record<string, unknown>;
+        }>
+      ).find((i) => i.senseId === healthyWord.senseId)!;
+
+      const sampleAnswer =
+        mode === 'MATCHING'
+          ? {
+              selectedMatchId: (
+                healthyItem.promptSnapshot.boardRightCards as Array<{ matchId: string }>
+              )[0].matchId,
+            }
+          : {
+              selectedOptionId: (healthyItem.promptSnapshot.options as Array<{ id: string }>)[0].id,
+            };
+
+      createdSessions.push({
+        mode,
+        sessionId: startRes.body.id as string,
+        healthyItemId: healthyItem.id,
+        sampleAnswer,
+      });
+    }
+
+    // Admin moderates the PUBLIC deck to HIDDEN
+    await prisma.deck.update({
+      where: { id: pubDeckId },
+      data: { moderationStatus: 'HIDDEN' },
+    });
+
+    // Across ALL THREE modes (MATCHING, QUIZ, LISTENING):
+    // 1. GET /sessions/:id MUST NOT contain secretTerm or secretMeaning anywhere (every item redacted)
+    // 2. Submitting an answer even on the healthy GLOBAL sibling item MUST return 409 Conflict
+    // 3. Abandoning each session MUST still succeed (200 OK)
+    for (const entry of createdSessions) {
+      const detailRes = await request(app.getHttpServer())
+        .get(`/api/v1/learning/sessions/${entry.sessionId}`)
+        .set('Authorization', `Bearer ${learner.accessToken}`)
+        .expect(200);
+
+      const serialized = JSON.stringify(detailRes.body);
+      expect(serialized).not.toContain(secretTerm);
+      expect(serialized).not.toContain(secretMeaning);
+      for (const item of detailRes.body.items as Array<{
+        promptSnapshot: Record<string, unknown>;
+        revealedAnswer: unknown;
+      }>) {
+        expect(item.promptSnapshot).toEqual({ unavailable: true });
+        expect(item.revealedAnswer).toBeNull();
+      }
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/learning/sessions/${entry.sessionId}/items/${entry.healthyItemId}/answer`)
+        .set('Authorization', `Bearer ${learner.accessToken}`)
+        .send({ submittedAnswer: entry.sampleAnswer })
+        .expect(409);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/learning/sessions/${entry.sessionId}/abandon`)
+        .set('Authorization', `Bearer ${learner.accessToken}`)
+        .expect(200);
+    }
+
+    // Zero ReviewLogs written across all 3 blocked submissions
+    const logCount = await prisma.reviewLog.count({ where: { userId: learner.id } });
+    expect(logCount).toBe(0);
+  });
 });
