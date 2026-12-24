@@ -7,7 +7,11 @@ import {
   isoDateToUtcDate,
 } from '../../common/utils/streak.util';
 import { PrismaService } from '../../prisma/prisma.service';
-import type { LeaderboardQueryDto, StreakQueryDto } from './dto/gamification-query.dto';
+import {
+  LEADERBOARD_MAX_PAGE,
+  type LeaderboardQueryDto,
+  type StreakQueryDto,
+} from './dto/gamification-query.dto';
 import type {
   AchievementItemDto,
   GamificationAchievementsResponseDto,
@@ -34,6 +38,28 @@ interface RawLeaderboardRow {
   xp: number;
   xp_total: number;
 }
+
+interface RawViewerRankedRow {
+  rank: number;
+  xp: number;
+  xp_total: number;
+}
+
+interface RawViewerPrivateRow {
+  leaderboard_visible: boolean;
+  xp_total: number;
+  period_xp: number;
+}
+
+interface RawLeaderboardSnapshotRow {
+  total: number;
+  items: RawLeaderboardRow[] | null;
+  viewer_ranked: RawViewerRankedRow | null;
+  viewer_private: RawViewerPrivateRow | null;
+}
+
+const LEADERBOARD_MAX_LIMIT = 50;
+const LEADERBOARD_MAX_OFFSET = (LEADERBOARD_MAX_PAGE - 1) * LEADERBOARD_MAX_LIMIT;
 
 @Injectable()
 export class GamificationService {
@@ -187,14 +213,15 @@ export class GamificationService {
   ): Promise<GamificationLeaderboardResponseDto> {
     const now = new Date();
     const period = query.period ?? 'weekly';
-    const page = query.page ?? 1;
-    const limit = query.limit ?? 20;
-    const offset = (page - 1) * limit;
+    const page = Math.min(LEADERBOARD_MAX_PAGE, Math.max(1, Math.floor(query.page ?? 1)));
+    const limit = Math.min(LEADERBOARD_MAX_LIMIT, Math.max(1, Math.floor(query.limit ?? 20)));
+    const offset = Math.min(LEADERBOARD_MAX_OFFSET, (page - 1) * limit);
     const window = getVietnamLeaderboardWindow(period, now);
+    const viewerUuid = viewerUserId ?? null;
 
     if (period === 'all_time') {
-      const [rows, countRows, myRank] = await Promise.all([
-        this.prisma.$queryRaw<Array<RawLeaderboardRow>>`
+      const snapshotRows = await this.prisma.$queryRaw<Array<RawLeaderboardSnapshotRow>>`
+        WITH ranked AS (
           SELECT
             (ROW_NUMBER() OVER (ORDER BY us.xp_total DESC, u.id ASC))::int AS rank,
             u.id AS user_id,
@@ -208,29 +235,49 @@ export class GamificationService {
           WHERE u.status = 'ACTIVE'
             AND COALESCE(up.leaderboard_visible, true) = true
             AND us.xp_total > 0
-          ORDER BY us.xp_total DESC, u.id ASC
+        ),
+        paged AS (
+          SELECT rank, user_id, display_name, avatar_url, xp, xp_total
+          FROM ranked
+          ORDER BY rank ASC
           LIMIT ${limit} OFFSET ${offset}
-        `,
-        this.prisma.$queryRaw<Array<{ total: number }>>`
-          SELECT COUNT(*)::int AS total
-          FROM user_stats us
-          JOIN users u ON u.id = us.user_id
+        ),
+        viewer_rank AS (
+          SELECT rank, xp, xp_total
+          FROM ranked
+          WHERE ${viewerUuid}::uuid IS NOT NULL AND user_id = ${viewerUuid}::uuid
+        ),
+        viewer_priv AS (
+          SELECT
+            COALESCE(up.leaderboard_visible, true) AS leaderboard_visible,
+            COALESCE(us.xp_total, 0)::int AS xp_total,
+            COALESCE(us.xp_total, 0)::int AS period_xp
+          FROM users u
           LEFT JOIN user_preferences up ON up.user_id = u.id
-          WHERE u.status = 'ACTIVE'
-            AND COALESCE(up.leaderboard_visible, true) = true
-            AND us.xp_total > 0
-        `,
-        viewerUserId ? this.computeMyAllTimeRank(viewerUserId) : Promise.resolve(null),
-      ]);
+          LEFT JOIN user_stats us ON us.user_id = u.id
+          WHERE ${viewerUuid}::uuid IS NOT NULL AND u.id = ${viewerUuid}::uuid
+        )
+        SELECT
+          (SELECT COUNT(*)::int FROM ranked) AS total,
+          COALESCE(
+            (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.rank ASC) FROM paged p),
+            '[]'::jsonb
+          ) AS items,
+          (SELECT to_jsonb(vr) FROM viewer_rank vr LIMIT 1) AS viewer_ranked,
+          (SELECT to_jsonb(vp) FROM viewer_priv vp LIMIT 1) AS viewer_private
+      `;
 
-      const total = countRows[0]?.total ?? 0;
+      const snapshot = snapshotRows[0];
+      const total = snapshot?.total ?? 0;
+      const rawItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
+
       return {
         period,
         timezone: window.timezone,
         periodStart: null,
         periodEnd: null,
-        items: rows.map((row) => this.mapLeaderboardRow(row)),
-        myRank,
+        items: rawItems.map((row) => this.mapLeaderboardRow(row)),
+        myRank: this.resolveViewerRank(viewerUuid, snapshot),
         meta: {
           page,
           limit,
@@ -243,160 +290,9 @@ export class GamificationService {
     const periodStart = window.periodStart!;
     const periodEnd = window.periodEnd!;
 
-    const [rows, countRows, myRank] = await Promise.all([
-      this.prisma.$queryRaw<Array<RawLeaderboardRow>>`
-        WITH period_scores AS (
-          SELECT
-            xe.user_id,
-            LEAST(SUM(xe.delta), 2147483647)::int AS period_xp
-          FROM xp_events xe
-          JOIN users u ON u.id = xe.user_id
-          LEFT JOIN user_preferences up ON up.user_id = u.id
-          WHERE xe.occurred_at >= ${periodStart}
-            AND xe.occurred_at < ${periodEnd}
-            AND u.status = 'ACTIVE'
-            AND COALESCE(up.leaderboard_visible, true) = true
-          GROUP BY xe.user_id
-          HAVING SUM(xe.delta) > 0
-        )
-        SELECT
-          (ROW_NUMBER() OVER (ORDER BY ps.period_xp DESC, ps.user_id ASC))::int AS rank,
-          u.id AS user_id,
-          u.display_name,
-          u.avatar_url,
-          ps.period_xp AS xp,
-          GREATEST(COALESCE(us.xp_total, 0), ps.period_xp)::int AS xp_total
-        FROM period_scores ps
-        JOIN users u ON u.id = ps.user_id
-        LEFT JOIN user_stats us ON us.user_id = ps.user_id
-        ORDER BY ps.period_xp DESC, ps.user_id ASC
-        LIMIT ${limit} OFFSET ${offset}
-      `,
-      this.prisma.$queryRaw<Array<{ total: number }>>`
-        SELECT COUNT(*)::int AS total
-        FROM (
-          SELECT xe.user_id
-          FROM xp_events xe
-          JOIN users u ON u.id = xe.user_id
-          LEFT JOIN user_preferences up ON up.user_id = u.id
-          WHERE xe.occurred_at >= ${periodStart}
-            AND xe.occurred_at < ${periodEnd}
-            AND u.status = 'ACTIVE'
-            AND COALESCE(up.leaderboard_visible, true) = true
-          GROUP BY xe.user_id
-          HAVING SUM(xe.delta) > 0
-        ) eligible
-      `,
-      viewerUserId
-        ? this.computeMyPeriodRank(viewerUserId, periodStart, periodEnd)
-        : Promise.resolve(null),
-    ]);
-
-    const total = countRows[0]?.total ?? 0;
-
-    return {
-      period,
-      timezone: window.timezone,
-      periodStart: window.periodStartIso,
-      periodEnd: window.periodEndIso,
-      items: rows.map((row) => this.mapLeaderboardRow(row)),
-      myRank,
-      meta: {
-        page,
-        limit,
-        total,
-        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
-      },
-    };
-  }
-
-  private async computeMyAllTimeRank(userId: string): Promise<LeaderboardMyRankDto> {
-    const [pref, stats] = await Promise.all([
-      this.prisma.userPreference.findUnique({
-        where: { userId },
-        select: { leaderboardVisible: true },
-      }),
-      this.prisma.userStats.findUnique({
-        where: { userId },
-        select: { xpTotal: true },
-      }),
-    ]);
-
-    const leaderboardVisible = pref?.leaderboardVisible ?? true;
-    const xpTotal = stats?.xpTotal ?? 0;
-    const level = calculateLevel(xpTotal);
-
-    if (!leaderboardVisible || xpTotal <= 0) {
-      return {
-        rank: null,
-        xp: xpTotal,
-        level,
-        leaderboardVisible,
-      };
-    }
-
-    const rankRows = await this.prisma.$queryRaw<Array<{ rank: number }>>`
-      SELECT (1 + COUNT(*))::int AS rank
-      FROM user_stats us
-      JOIN users u ON u.id = us.user_id
-      LEFT JOIN user_preferences up ON up.user_id = u.id
-      WHERE u.status = 'ACTIVE'
-        AND COALESCE(up.leaderboard_visible, true) = true
-        AND us.xp_total > 0
-        AND (
-          us.xp_total > ${xpTotal}
-          OR (us.xp_total = ${xpTotal} AND u.id < ${userId}::uuid)
-        )
-    `;
-
-    return {
-      rank: rankRows[0]?.rank ?? 1,
-      xp: xpTotal,
-      level,
-      leaderboardVisible,
-    };
-  }
-
-  private async computeMyPeriodRank(
-    userId: string,
-    periodStart: Date,
-    periodEnd: Date,
-  ): Promise<LeaderboardMyRankDto> {
-    const [pref, stats, myXpRows] = await Promise.all([
-      this.prisma.userPreference.findUnique({
-        where: { userId },
-        select: { leaderboardVisible: true },
-      }),
-      this.prisma.userStats.findUnique({
-        where: { userId },
-        select: { xpTotal: true },
-      }),
-      this.prisma.$queryRaw<Array<{ period_xp: number }>>`
-        SELECT LEAST(COALESCE(SUM(xe.delta), 0), 2147483647)::int AS period_xp
-        FROM xp_events xe
-        WHERE xe.user_id = ${userId}::uuid
-          AND xe.occurred_at >= ${periodStart}
-          AND xe.occurred_at < ${periodEnd}
-      `,
-    ]);
-
-    const leaderboardVisible = pref?.leaderboardVisible ?? true;
-    const periodXp = myXpRows[0]?.period_xp ?? 0;
-    const xpTotal = Math.max(stats?.xpTotal ?? 0, periodXp);
-    const level = calculateLevel(xpTotal);
-
-    if (!leaderboardVisible || periodXp <= 0) {
-      return {
-        rank: null,
-        xp: periodXp,
-        level,
-        leaderboardVisible,
-      };
-    }
-
-    const rankRows = await this.prisma.$queryRaw<Array<{ rank: number }>>`
-      SELECT (1 + COUNT(*))::int AS rank
-      FROM (
+    // Single-statement MVCC snapshot: aggregates xp_events ONCE and keeps items, total, and myRank 100% consistent.
+    const snapshotRows = await this.prisma.$queryRaw<Array<RawLeaderboardSnapshotRow>>`
+      WITH period_scores AS (
         SELECT
           xe.user_id,
           LEAST(SUM(xe.delta), 2147483647)::int AS period_xp
@@ -409,16 +305,105 @@ export class GamificationService {
           AND COALESCE(up.leaderboard_visible, true) = true
         GROUP BY xe.user_id
         HAVING SUM(xe.delta) > 0
-      ) ps
-      WHERE ps.period_xp > ${periodXp}
-         OR (ps.period_xp = ${periodXp} AND ps.user_id < ${userId}::uuid)
+      ),
+      ranked AS (
+        SELECT
+          (ROW_NUMBER() OVER (ORDER BY ps.period_xp DESC, ps.user_id ASC))::int AS rank,
+          u.id AS user_id,
+          u.display_name,
+          u.avatar_url,
+          ps.period_xp AS xp,
+          GREATEST(COALESCE(us.xp_total, 0), ps.period_xp)::int AS xp_total
+        FROM period_scores ps
+        JOIN users u ON u.id = ps.user_id
+        LEFT JOIN user_stats us ON us.user_id = ps.user_id
+      ),
+      paged AS (
+        SELECT rank, user_id, display_name, avatar_url, xp, xp_total
+        FROM ranked
+        ORDER BY rank ASC
+        LIMIT ${limit} OFFSET ${offset}
+      ),
+      viewer_rank AS (
+        SELECT rank, xp, xp_total
+        FROM ranked
+        WHERE ${viewerUuid}::uuid IS NOT NULL AND user_id = ${viewerUuid}::uuid
+      ),
+      viewer_priv AS (
+        SELECT
+          COALESCE(up.leaderboard_visible, true) AS leaderboard_visible,
+          COALESCE(us.xp_total, 0)::int AS xp_total,
+          COALESCE(
+            (
+              SELECT LEAST(COALESCE(SUM(xe.delta), 0), 2147483647)::int
+              FROM xp_events xe
+              WHERE xe.user_id = u.id
+                AND xe.occurred_at >= ${periodStart}
+                AND xe.occurred_at < ${periodEnd}
+            ),
+            0
+          )::int AS period_xp
+        FROM users u
+        LEFT JOIN user_preferences up ON up.user_id = u.id
+        LEFT JOIN user_stats us ON us.user_id = u.id
+        WHERE ${viewerUuid}::uuid IS NOT NULL AND u.id = ${viewerUuid}::uuid
+      )
+      SELECT
+        (SELECT COUNT(*)::int FROM ranked) AS total,
+        COALESCE(
+          (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.rank ASC) FROM paged p),
+          '[]'::jsonb
+        ) AS items,
+        (SELECT to_jsonb(vr) FROM viewer_rank vr LIMIT 1) AS viewer_ranked,
+        (SELECT to_jsonb(vp) FROM viewer_priv vp LIMIT 1) AS viewer_private
     `;
 
+    const snapshot = snapshotRows[0];
+    const total = snapshot?.total ?? 0;
+    const rawItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
+
     return {
-      rank: rankRows[0]?.rank ?? 1,
+      period,
+      timezone: window.timezone,
+      periodStart: window.periodStartIso,
+      periodEnd: window.periodEndIso,
+      items: rawItems.map((row) => this.mapLeaderboardRow(row)),
+      myRank: this.resolveViewerRank(viewerUuid, snapshot),
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+      },
+    };
+  }
+
+  private resolveViewerRank(
+    viewerUuid: string | null,
+    snapshot: RawLeaderboardSnapshotRow | undefined,
+  ): LeaderboardMyRankDto | null {
+    if (!viewerUuid) {
+      return null;
+    }
+
+    const ranked = snapshot?.viewer_ranked ?? null;
+    if (ranked) {
+      return {
+        rank: ranked.rank,
+        xp: ranked.xp,
+        level: calculateLevel(ranked.xp_total),
+        leaderboardVisible: true,
+      };
+    }
+
+    const priv = snapshot?.viewer_private ?? null;
+    const periodXp = priv?.period_xp ?? 0;
+    const xpTotal = Math.max(priv?.xp_total ?? 0, periodXp);
+    return {
+      rank: null,
       xp: periodXp,
-      level,
-      leaderboardVisible,
+      level: calculateLevel(xpTotal),
+      leaderboardVisible: priv?.leaderboard_visible ?? true,
     };
   }
 

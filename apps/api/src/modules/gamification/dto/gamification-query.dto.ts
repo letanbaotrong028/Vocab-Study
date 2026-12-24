@@ -21,6 +21,8 @@ export class StreakQueryDto {
   days: number = STREAK_DEFAULT_DAYS;
 }
 
+export const LEADERBOARD_MAX_PAGE = 10_000;
+
 export class LeaderboardQueryDto {
   @ApiPropertyOptional({
     enum: LEADERBOARD_PERIODS,
@@ -31,10 +33,11 @@ export class LeaderboardQueryDto {
   @IsIn(LEADERBOARD_PERIODS, { message: 'period phải thuộc weekly | monthly | all_time' })
   period: LeaderboardPeriod = 'weekly';
 
-  @ApiPropertyOptional({ default: 1, minimum: 1 })
+  @ApiPropertyOptional({ default: 1, minimum: 1, maximum: LEADERBOARD_MAX_PAGE })
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(LEADERBOARD_MAX_PAGE, { message: `page không được vượt quá ${LEADERBOARD_MAX_PAGE}` })
   page: number = 1;
 
   @ApiPropertyOptional({ default: 20, minimum: 1, maximum: 50 })

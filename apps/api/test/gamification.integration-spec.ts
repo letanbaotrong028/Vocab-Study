@@ -217,6 +217,21 @@ describe('Gamification Module Integration (Real PostgreSQL)', () => {
       .get('/api/v1/gamification/leaderboard')
       .query({ period: 'yearly' })
       .expect(400);
+
+    // Extremely large page (> 10_000 / unsafe JS integer) MUST return 400, never 500
+    await request(app.getHttpServer())
+      .get('/api/v1/gamification/leaderboard')
+      .query({ page: '999999999999999999999', limit: 50 })
+      .expect(400);
+    await request(app.getHttpServer())
+      .get('/api/v1/gamification/leaderboard')
+      .query({ page: 10001, limit: 50 })
+      .expect(400);
+    const maxPageRes = await request(app.getHttpServer())
+      .get('/api/v1/gamification/leaderboard')
+      .query({ page: 10000, limit: 50 })
+      .expect(200);
+    expect(maxPageRes.body.items).toEqual([]);
   });
 
   it('2. End-to-end gamification flow via LearningModule: streak, level, active achievements (excluding inactive), and leaderboard myRank stay 100% synced', async () => {
