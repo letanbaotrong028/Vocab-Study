@@ -927,6 +927,30 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
     await request(app.getHttpServer())
       .get(`/api/v1/media/local-files/${personalAvatar.mediaId}`)
       .expect(404);
+
+    // Concurrent transfers of the same OFFICIAL deck (adminNew -> adminThird vs adminNew -> adminFourth):
+    // FOR UPDATE serialization ensures final deck owner and exclusive cover MediaAsset owner ALWAYS match!
+    const adminThird = await createVerifiedAccount('media-adm3', 'ADMIN');
+    const adminFourth = await createVerifiedAccount('media-adm4', 'ADMIN');
+    const [t1, t2] = await Promise.all([
+      request(app.getHttpServer())
+        .post(`/api/v1/admin/decks/official/${offDeckId}/transfer`)
+        .set('Authorization', `Bearer ${adminNew.accessToken}`)
+        .send({ newAdminId: adminThird.id }),
+      request(app.getHttpServer())
+        .post(`/api/v1/admin/decks/official/${offDeckId}/transfer`)
+        .set('Authorization', `Bearer ${adminNew.accessToken}`)
+        .send({ newAdminId: adminFourth.id }),
+    ]);
+    expect(t1.status).toBe(200);
+    expect(t2.status).toBe(200);
+
+    const [finalDeck, finalCoverAsset] = await Promise.all([
+      prisma.deck.findUniqueOrThrow({ where: { id: offDeckId } }),
+      prisma.mediaAsset.findUniqueOrThrow({ where: { id: deckCover.mediaId } }),
+    ]);
+    expect([adminThird.id, adminFourth.id]).toContain(finalDeck.ownerUserId);
+    expect(finalCoverAsset.ownerUserId).toBe(finalDeck.ownerUserId);
   });
 
   it('8. P2 concurrency regression: two concurrent PATCH /admin/decks/official/:id calls at 1999 items serialize via FOR UPDATE, never exceed 2000, and assign unique positions', async () => {

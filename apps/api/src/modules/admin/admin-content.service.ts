@@ -804,6 +804,9 @@ export class AdminContentService {
   ): Promise<AdminTransferOfficialDeckResponseDto> {
     try {
       return await this.prisma.$transaction(async (tx) => {
+        // Lock the deck row FIRST so concurrent transfers strictly serialize and read fresh ownerUserId.
+        await tx.$executeRaw`SELECT id FROM decks WHERE id = ${deckId}::uuid FOR UPDATE`;
+
         const existing = await tx.deck.findUnique({
           where: { id: deckId },
           select: {
@@ -830,18 +833,29 @@ export class AdminContentService {
           )
         `;
 
-        // Transfer ownership of the OFFICIAL deck's confirmed cover MediaAsset to the new Admin
-        // so anonymizing the former Admin never deletes or breaks the deck's cover image.
+        // Transfer ownership of the cover MediaAsset only when it is NOT shared by another active
+        // deck still owned by the previous owner (shared covers remain protected from anonymize
+        // deletion by `MediaService.markUnreferencedUserMediaDeletedInTx`).
         if (existing.coverUrl && existing.ownerUserId !== dto.newAdminId) {
-          await tx.mediaAsset.updateMany({
+          const otherOwnedDeckUsingCover = await tx.deck.count({
             where: {
               ownerUserId: existing.ownerUserId,
-              purpose: 'DECK_COVER',
-              status: 'CONFIRMED',
-              publicUrl: existing.coverUrl,
+              id: { not: deckId },
+              coverUrl: existing.coverUrl,
+              archivedAt: null,
             },
-            data: { ownerUserId: dto.newAdminId },
           });
+          if (otherOwnedDeckUsingCover === 0) {
+            await tx.mediaAsset.updateMany({
+              where: {
+                ownerUserId: existing.ownerUserId,
+                purpose: 'DECK_COVER',
+                status: 'CONFIRMED',
+                publicUrl: existing.coverUrl,
+              },
+              data: { ownerUserId: dto.newAdminId },
+            });
+          }
         }
 
         return {
