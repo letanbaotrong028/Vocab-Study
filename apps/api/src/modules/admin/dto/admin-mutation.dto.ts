@@ -97,7 +97,7 @@ export class AdminGlobalSenseInputDto {
   @Transform(trimNullableString)
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @MaxLength(40)
+  @MaxLength(32)
   partOfSpeech?: string | null;
 
   @ApiPropertyOptional({ type: String, nullable: true, example: 'chương trình giảng dạy' })
@@ -159,7 +159,7 @@ export class AdminCreateGlobalVocabDto {
   @IsOptional()
   @Transform(trimString)
   @IsString()
-  @MaxLength(16)
+  @MaxLength(8)
   language?: string;
 
   @ApiPropertyOptional({ type: String, nullable: true, example: '/juːˈbɪk.wɪ.təs/' })
@@ -235,7 +235,7 @@ export class AdminUpdateGlobalVocabSenseDto {
   @Transform(trimNullableString)
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @MaxLength(40)
+  @MaxLength(32)
   partOfSpeech?: string | null;
 
   @ApiPropertyOptional({ type: String, nullable: true })
@@ -388,7 +388,7 @@ export class AdminCreateRoadmapDto {
   @Matches(ROADMAP_SLUG_REGEX, {
     message: 'slug chỉ gồm chữ thường, chữ số và dấu gạch ngang (vd: ielts-band-7)',
   })
-  @MaxLength(120)
+  @MaxLength(100)
   slug!: string;
 
   @ApiProperty({ example: 'Lộ trình TOEIC Business Essential' })
@@ -427,7 +427,7 @@ export class AdminCreateRoadmapDto {
   @Transform(trimNullableString)
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @MaxLength(40)
+  @MaxLength(32)
   level?: string | null;
 
   @ApiPropertyOptional({
@@ -451,7 +451,7 @@ export class AdminUpdateRoadmapDto {
   @Matches(ROADMAP_SLUG_REGEX, {
     message: 'slug chỉ gồm chữ thường, chữ số và dấu gạch ngang',
   })
-  @MaxLength(120)
+  @MaxLength(100)
   slug?: string;
 
   @ApiPropertyOptional()
@@ -491,7 +491,7 @@ export class AdminUpdateRoadmapDto {
   @Transform(trimNullableString)
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @MaxLength(40)
+  @MaxLength(32)
   level?: string | null;
 
   @ApiPropertyOptional({

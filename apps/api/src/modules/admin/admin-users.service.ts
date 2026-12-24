@@ -245,17 +245,10 @@ export class AdminUsersService {
           );
         }
 
-        const ownedMedia = await tx.mediaAsset.findMany({
-          where: { ownerUserId: targetUserId, status: { not: 'DELETED' } },
-          select: { id: true, objectKey: true },
-        });
-
-        if (ownedMedia.length > 0) {
-          await tx.mediaAsset.updateMany({
-            where: { id: { in: ownedMedia.map((m) => m.id) } },
-            data: { status: 'DELETED', publicUrl: null },
-          });
-        }
+        const deletableObjectKeys = await this.mediaService.markUnreferencedUserMediaDeletedInTx(
+          tx,
+          targetUserId,
+        );
 
         await tx.$executeRaw`SELECT vocabstudy_anonymize_user(${targetUserId}::uuid)`;
 
@@ -273,7 +266,7 @@ export class AdminUsersService {
           },
         });
 
-        return ownedMedia.map((m) => m.objectKey);
+        return deletableObjectKeys;
       });
     } catch (error) {
       rethrowMappedAdminPgError(error);

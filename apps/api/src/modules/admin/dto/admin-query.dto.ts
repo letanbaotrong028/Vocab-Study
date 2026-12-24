@@ -102,7 +102,7 @@ export class AdminListGlobalVocabQueryDto extends AdminPaginationQueryDto {
   @IsOptional()
   @Transform(trimToOptionalString)
   @IsString()
-  @MaxLength(16)
+  @MaxLength(8)
   language?: string;
 
   @ApiPropertyOptional({

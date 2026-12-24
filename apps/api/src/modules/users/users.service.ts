@@ -323,20 +323,13 @@ export class UsersService {
         );
       }
 
-      const ownedMedia = await tx.mediaAsset.findMany({
-        where: { ownerUserId: actor.id, status: { not: 'DELETED' } },
-        select: { id: true, objectKey: true },
-      });
-
-      if (ownedMedia.length > 0) {
-        await tx.mediaAsset.updateMany({
-          where: { id: { in: ownedMedia.map((m) => m.id) } },
-          data: { status: 'DELETED', publicUrl: null },
-        });
-      }
+      const deletableObjectKeys = await this.mediaService.markUnreferencedUserMediaDeletedInTx(
+        tx,
+        actor.id,
+      );
 
       await tx.$executeRaw`SELECT vocabstudy_anonymize_user(${actor.id}::uuid)`;
-      return ownedMedia.map((m) => m.objectKey);
+      return deletableObjectKeys;
     };
 
     let objectKeysToDelete: string[];

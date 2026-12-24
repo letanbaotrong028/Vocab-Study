@@ -9,6 +9,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Prisma } from '../../../generated/prisma/client';
 import type { MediaPurpose } from '../../../generated/prisma/enums';
 import type { AuthUser } from '../../common/interfaces/auth-user.interface';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -456,6 +457,85 @@ export class MediaService {
         ? 'URL ảnh đại diện phải được xác nhận qua POST /media/confirm hoặc thuộc danh sách host HTTPS được phép'
         : `URL ${label} phải là tệp media do bạn tải lên và đã được xác nhận qua POST /media/confirm`,
     );
+  }
+
+  /**
+   * Inside an account anonymization transaction, marks only UNREFERENCED media assets owned by
+   * `userId` as DELETED and returns their storage object keys for post-commit cleanup.
+   *
+   * Assets still referenced by surviving system/other-owner resources (e.g. a transferred OFFICIAL
+   * deck cover, a LearningPath cover, or another user's record) remain CONFIRMED and intact so
+   * public/official images never break when an old admin account is anonymized.
+   */
+  async markUnreferencedUserMediaDeletedInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ): Promise<string[]> {
+    const ownedMedia = await tx.mediaAsset.findMany({
+      where: { ownerUserId: userId, status: { not: 'DELETED' } },
+      select: { id: true, objectKey: true, publicUrl: true },
+    });
+
+    if (ownedMedia.length === 0) {
+      return [];
+    }
+
+    const urls = ownedMedia
+      .map((m) => m.publicUrl)
+      .filter((url): url is string => Boolean(url && url.length > 0));
+
+    const protectedUrls = new Set<string>();
+    if (urls.length > 0) {
+      const roadmapRefs = await tx.learningPath.findMany({
+        where: { coverUrl: { in: urls } },
+        select: { coverUrl: true },
+      });
+      for (const ref of roadmapRefs) {
+        if (ref.coverUrl) {
+          protectedUrls.add(ref.coverUrl);
+        }
+      }
+
+      const otherDeckRefs = await tx.deck.findMany({
+        where: {
+          coverUrl: { in: urls },
+          ownerUserId: { not: userId },
+          archivedAt: null,
+        },
+        select: { coverUrl: true },
+      });
+      for (const ref of otherDeckRefs) {
+        if (ref.coverUrl) {
+          protectedUrls.add(ref.coverUrl);
+        }
+      }
+
+      const otherUserRefs = await tx.user.findMany({
+        where: {
+          avatarUrl: { in: urls },
+          id: { not: userId },
+        },
+        select: { avatarUrl: true },
+      });
+      for (const ref of otherUserRefs) {
+        if (ref.avatarUrl) {
+          protectedUrls.add(ref.avatarUrl);
+        }
+      }
+    }
+
+    const deletable = ownedMedia.filter(
+      (asset) => !asset.publicUrl || !protectedUrls.has(asset.publicUrl),
+    );
+
+    if (deletable.length > 0) {
+      await tx.mediaAsset.updateMany({
+        where: { id: { in: deletable.map((m) => m.id) } },
+        data: { status: 'DELETED', publicUrl: null },
+      });
+    }
+
+    return deletable.map((m) => m.objectKey);
   }
 
   /**

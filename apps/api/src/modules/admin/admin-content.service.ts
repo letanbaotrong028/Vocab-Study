@@ -606,6 +606,10 @@ export class AdminContentService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        // Acquire exclusive deck row lock FIRST so concurrent PATCH item additions
+        // cannot race past OFFICIAL_DECK_MAX_ITEMS (2000) or assign duplicate positions.
+        await tx.$executeRaw`SELECT id FROM decks WHERE id = ${deckId}::uuid FOR UPDATE`;
+
         const existing = await tx.deck.findUnique({
           where: { id: deckId },
           select: {
@@ -802,7 +806,14 @@ export class AdminContentService {
       return await this.prisma.$transaction(async (tx) => {
         const existing = await tx.deck.findUnique({
           where: { id: deckId },
-          select: { id: true, kind: true, title: true, ownerUserId: true, archivedAt: true },
+          select: {
+            id: true,
+            kind: true,
+            title: true,
+            coverUrl: true,
+            ownerUserId: true,
+            archivedAt: true,
+          },
         });
 
         if (!existing || existing.kind !== 'OFFICIAL' || existing.archivedAt !== null) {
@@ -818,6 +829,20 @@ export class AdminContentService {
             ${dto.newAdminId}::uuid
           )
         `;
+
+        // Transfer ownership of the OFFICIAL deck's confirmed cover MediaAsset to the new Admin
+        // so anonymizing the former Admin never deletes or breaks the deck's cover image.
+        if (existing.coverUrl && existing.ownerUserId !== dto.newAdminId) {
+          await tx.mediaAsset.updateMany({
+            where: {
+              ownerUserId: existing.ownerUserId,
+              purpose: 'DECK_COVER',
+              status: 'CONFIRMED',
+              publicUrl: existing.coverUrl,
+            },
+            data: { ownerUserId: dto.newAdminId },
+          });
+        }
 
         return {
           deckId: existing.id,

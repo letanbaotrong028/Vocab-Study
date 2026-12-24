@@ -7,11 +7,21 @@ import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { AllExceptionsFilter } from '../src/common/filters/http-exception.filter';
 import { AuthMailService, type SendOtpEmailParams } from '../src/modules/auth/auth-mail.service';
+import { MediaService } from '../src/modules/media/media.service';
 import { PrismaService } from '../src/prisma/prisma.service';
+
+const VALID_PNG_BYTES = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+  0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+  0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+  0x44, 0xae, 0x42, 0x60, 0x82,
+]);
 
 describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
+  let mediaService: MediaService;
   const sentEmails: SendOtpEmailParams[] = [];
 
   const createdAdminIds: string[] = [];
@@ -19,6 +29,7 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
   const createdGlobalEntryIds: string[] = [];
   const createdOfficialDeckIds: string[] = [];
   const createdRoadmapIds: string[] = [];
+  const createdMediaIds: string[] = [];
   let originalFacebookSetting: { value: string; description: string | null } | null = null;
 
   beforeAll(async () => {
@@ -52,6 +63,7 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
 
     await app.init();
     prisma = app.get(PrismaService);
+    mediaService = app.get(MediaService);
 
     const existingSetting = await prisma.systemSetting.findUnique({
       where: { key: 'community.facebook_url' },
@@ -96,6 +108,15 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
 
     // Remove test content reports, official decks, and global entries
     const allTestUserIds = [...createdUserIds, ...createdAdminIds];
+    if (createdMediaIds.length > 0) {
+      const assets = await prisma.mediaAsset.findMany({
+        where: { id: { in: createdMediaIds } },
+        select: { objectKey: true },
+      });
+      await mediaService.deleteStoredObjectsBestEffort(assets.map((a) => a.objectKey));
+      await prisma.mediaAsset.deleteMany({ where: { id: { in: createdMediaIds } } });
+    }
+
     if (allTestUserIds.length > 0) {
       await prisma.contentReport.deleteMany({
         where: {
@@ -117,6 +138,15 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
         where: { entryId: { in: createdGlobalEntryIds } },
       });
       await prisma.vocabularyEntry.deleteMany({ where: { id: { in: createdGlobalEntryIds } } });
+    }
+
+    if (createdMediaIds.length > 0) {
+      const assets = await prisma.mediaAsset.findMany({
+        where: { id: { in: createdMediaIds } },
+        select: { objectKey: true },
+      });
+      await mediaService.deleteStoredObjectsBestEffort(assets.map((a) => a.objectKey));
+      await prisma.mediaAsset.deleteMany({ where: { id: { in: createdMediaIds } } });
     }
 
     if (allTestUserIds.length > 0) {
@@ -793,5 +823,247 @@ describe('Admin Module & Public Settings Integration (Real PostgreSQL)', () => {
       previousDeckModerationStatus: 'ACTIVE',
       newDeckModerationStatus: 'HIDDEN',
     });
+  });
+
+  it('7. P1 regression: transferring OFFICIAL deck & anonymizing old Admin preserves BOTH the transferred OFFICIAL deck cover AND Roadmap cover while deleting unreferenced personal media', async () => {
+    const adminOld = await createVerifiedAccount('media-old-adm', 'ADMIN');
+    const adminNew = await createVerifiedAccount('media-new-adm', 'ADMIN');
+
+    async function uploadAndConfirmPng(
+      token: string,
+      purpose: 'AVATAR' | 'DECK_COVER' | 'ROADMAP_COVER',
+    ) {
+      const presign = await request(app.getHttpServer())
+        .post('/api/v1/media/presign')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ purpose, contentType: 'image/png', sizeBytes: VALID_PNG_BYTES.length })
+        .expect(201);
+
+      const uploadUrl = new URL(presign.body.uploadUrl as string);
+      await request(app.getHttpServer())
+        .put(uploadUrl.pathname + uploadUrl.search)
+        .set('Content-Type', 'image/png')
+        .send(VALID_PNG_BYTES)
+        .expect(200);
+
+      const confirm = await request(app.getHttpServer())
+        .post('/api/v1/media/confirm')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ mediaId: presign.body.mediaId })
+        .expect(200);
+
+      const mediaId = confirm.body.mediaId as string;
+      createdMediaIds.push(mediaId);
+      return { mediaId, url: confirm.body.url as string };
+    }
+
+    // Old Admin uploads: (1) OFFICIAL deck cover, (2) Roadmap cover, (3) personal avatar
+    const deckCover = await uploadAndConfirmPng(adminOld.accessToken, 'DECK_COVER');
+    const roadmapCover = await uploadAndConfirmPng(adminOld.accessToken, 'ROADMAP_COVER');
+    const personalAvatar = await uploadAndConfirmPng(adminOld.accessToken, 'AVATAR');
+
+    await request(app.getHttpServer())
+      .patch('/api/v1/users/me')
+      .set('Authorization', `Bearer ${adminOld.accessToken}`)
+      .send({ avatarUrl: personalAvatar.url })
+      .expect(200);
+
+    // Create OFFICIAL deck with real uploaded cover & Roadmap with real uploaded cover
+    const offDeckRes = await request(app.getHttpServer())
+      .post('/api/v1/admin/decks/official')
+      .set('Authorization', `Bearer ${adminOld.accessToken}`)
+      .send({ title: 'Cover Survival Official Deck', coverUrl: deckCover.url })
+      .expect(201);
+    const offDeckId = offDeckRes.body.id as string;
+    createdOfficialDeckIds.push(offDeckId);
+
+    const roadmapRes = await request(app.getHttpServer())
+      .post('/api/v1/admin/roadmaps')
+      .set('Authorization', `Bearer ${adminOld.accessToken}`)
+      .send({
+        slug: `cover-survival-${randomUUID().slice(0, 6)}`,
+        title: 'Cover Survival Roadmap',
+        coverUrl: roadmapCover.url,
+        deckIds: [offDeckId],
+      })
+      .expect(201);
+    createdRoadmapIds.push(roadmapRes.body.id as string);
+
+    // Transfer OFFICIAL deck to adminNew -> deck cover MediaAsset reassigns to adminNew
+    await request(app.getHttpServer())
+      .post(`/api/v1/admin/decks/official/${offDeckId}/transfer`)
+      .set('Authorization', `Bearer ${adminOld.accessToken}`)
+      .send({ newAdminId: adminNew.id })
+      .expect(200);
+
+    // Anonymize adminOld
+    await request(app.getHttpServer())
+      .post(`/api/v1/admin/users/${adminOld.id}/anonymize`)
+      .set('Authorization', `Bearer ${adminNew.accessToken}`)
+      .send({ reason: 'Admin rotation' })
+      .expect(200);
+
+    // BOTH OFFICIAL deck cover AND Roadmap cover MUST still be downloadable (200 OK) & CONFIRMED!
+    await request(app.getHttpServer())
+      .get(`/api/v1/media/local-files/${deckCover.mediaId}`)
+      .expect(200);
+    await request(app.getHttpServer())
+      .get(`/api/v1/media/local-files/${roadmapCover.mediaId}`)
+      .expect(200);
+
+    const [deckCoverRow, roadmapCoverRow, personalAvatarRow, deckAfter] = await Promise.all([
+      prisma.mediaAsset.findUniqueOrThrow({ where: { id: deckCover.mediaId } }),
+      prisma.mediaAsset.findUniqueOrThrow({ where: { id: roadmapCover.mediaId } }),
+      prisma.mediaAsset.findUniqueOrThrow({ where: { id: personalAvatar.mediaId } }),
+      prisma.deck.findUniqueOrThrow({ where: { id: offDeckId } }),
+    ]);
+    expect(deckCoverRow.status).toBe('CONFIRMED');
+    expect(deckCoverRow.ownerUserId).toBe(adminNew.id);
+    expect(roadmapCoverRow.status).toBe('CONFIRMED');
+    expect(deckAfter.coverUrl).toBe(deckCover.url);
+
+    // Unreferenced personal avatar WAS deleted as expected (404)
+    expect(personalAvatarRow.status).toBe('DELETED');
+    await request(app.getHttpServer())
+      .get(`/api/v1/media/local-files/${personalAvatar.mediaId}`)
+      .expect(404);
+  });
+
+  it('8. P2 concurrency regression: two concurrent PATCH /admin/decks/official/:id calls at 1999 items serialize via FOR UPDATE, never exceed 2000, and assign unique positions', async () => {
+    const admin = await createVerifiedAccount('conc-2000', 'ADMIN');
+
+    // Bulk-seed 2001 GLOBAL entries + senses in 2 fast batch inserts
+    const batchTag = randomUUID().slice(0, 6);
+    const entryRows = Array.from({ length: 2001 }, (_, i) => {
+      const id = randomUUID();
+      const term = `cap${batchTag}w${i}`;
+      return {
+        id,
+        ownerUserId: null,
+        visibility: 'GLOBAL' as const,
+        term,
+        normalizedTerm: term,
+        language: 'en',
+      };
+    });
+    const senseRows = entryRows.map((entry, i) => ({
+      id: randomUUID(),
+      entryId: entry.id,
+      senseOrder: 1,
+      meaningVi: `nghĩa ${i}`,
+      contentVersion: 1,
+    }));
+
+    await prisma.vocabularyEntry.createMany({ data: entryRows });
+    await prisma.vocabularySense.createMany({ data: senseRows });
+    createdGlobalEntryIds.push(...entryRows.map((e) => e.id));
+
+    const deck = await prisma.deck.create({
+      data: {
+        ownerUserId: admin.id,
+        kind: 'OFFICIAL',
+        title: 'Concurrency 2000 Cap Official Deck',
+        visibility: 'PUBLIC',
+        moderationStatus: 'ACTIVE',
+        publishedAt: new Date(),
+      },
+    });
+    createdOfficialDeckIds.push(deck.id);
+
+    await prisma.deckItem.createMany({
+      data: senseRows.slice(0, 1999).map((sense, idx) => ({
+        deckId: deck.id,
+        senseId: sense.id,
+        position: idx + 1,
+      })),
+    });
+
+    const extraSenseA = senseRows[1999].id;
+    const extraSenseB = senseRows[2000].id;
+
+    // Fire two concurrent PATCH additions -> deck row FOR UPDATE lock ensures 1 succeeds (200) and 1 fails (422)!
+    const [resA, resB] = await Promise.all([
+      request(app.getHttpServer())
+        .patch(`/api/v1/admin/decks/official/${deck.id}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ addSenseIds: [extraSenseA] }),
+      request(app.getHttpServer())
+        .patch(`/api/v1/admin/decks/official/${deck.id}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ addSenseIds: [extraSenseB] }),
+    ]);
+
+    expect([resA.status, resB.status].sort()).toEqual([200, 422]);
+
+    const finalItems = await prisma.deckItem.findMany({
+      where: { deckId: deck.id },
+      select: { position: true },
+    });
+    expect(finalItems).toHaveLength(2000);
+    expect(new Set(finalItems.map((i) => i.position)).size).toBe(2000);
+  });
+
+  it('9. P2 validation regression: DTO @MaxLength bounds match Prisma VARCHAR limits (slug<=100, level<=32, language<=8, partOfSpeech<=32) and return 400 (never 500)', async () => {
+    const admin = await createVerifiedAccount('dto-bounds', 'ADMIN');
+
+    // Roadmap Create: slug 101 chars -> 400, level 33 chars -> 400
+    await request(app.getHttpServer())
+      .post('/api/v1/admin/roadmaps')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({ slug: 'a'.repeat(101), title: 'Too Long Slug Roadmap' })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/admin/roadmaps')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        slug: `ok-slug-${randomUUID().slice(0, 6)}`,
+        title: 'Too Long Level Roadmap',
+        level: 'L'.repeat(33),
+      })
+      .expect(400);
+
+    // Create valid roadmap, then test Update with slug 101 chars & level 33 chars -> 400
+    const rm = await request(app.getHttpServer())
+      .post('/api/v1/admin/roadmaps')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        slug: `bound-rm-${randomUUID().slice(0, 6)}`,
+        title: 'Bound Test Roadmap',
+        level: 'B'.repeat(32),
+      })
+      .expect(201);
+    createdRoadmapIds.push(rm.body.id as string);
+
+    await request(app.getHttpServer())
+      .patch(`/api/v1/admin/roadmaps/${rm.body.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({ slug: 'b'.repeat(101) })
+      .expect(400);
+    await request(app.getHttpServer())
+      .patch(`/api/v1/admin/roadmaps/${rm.body.id}`)
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({ level: 'X'.repeat(33) })
+      .expect(400);
+
+    // Global Vocabulary: language 9 chars -> 400, partOfSpeech 33 chars -> 400
+    await request(app.getHttpServer())
+      .post('/api/v1/admin/vocabulary/global')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        term: `langtest${randomUUID().slice(0, 5)}`,
+        language: 'a'.repeat(9),
+        senses: [{ meaningVi: 'nghĩa' }],
+      })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/admin/vocabulary/global')
+      .set('Authorization', `Bearer ${admin.accessToken}`)
+      .send({
+        term: `postest${randomUUID().slice(0, 5)}`,
+        senses: [{ partOfSpeech: 'p'.repeat(33), meaningVi: 'nghĩa' }],
+      })
+      .expect(400);
   });
 });
